@@ -1,15 +1,10 @@
 ![](https://github.com/user-attachments/assets/c4661df7-6101-4c46-9376-dedaeef8056b)
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Tests](https://github.com/BlockstreamResearch/smplx/actions/workflows/crates.yml/badge.svg?branch=master)](https://github.com/BlockstreamResearch/smplx/workflows/crates.yml)
-[![Integration](https://github.com/BlockstreamResearch/smplx/actions/workflows/fixtures.yml/badge.svg?branch=master)](https://github.com/BlockstreamResearch/smplx/workflows/fixtures.yml)
-[![Community](https://img.shields.io/endpoint?color=neon&logo=telegram&label=Chat&url=https%3A%2F%2Ftg.sumanjay.workers.dev%2Fsimplicity_community)](https://t.me/simplicity_community)
 
 # Smplx
 
-> This is Sequentia's copy of Simplex, and it works with Sequentia networks only: it speaks Sequentia's transaction encoding, and refuses the Liquid and Elements networks at runtime with a message that says so. Use upstream Simplex for Liquid. [SEQUENTIA.md](SEQUENTIA.md) says what differs on Sequentia and how to use it there.
-
-**A blazingly-fast, ux-first Simplicity development framework.**
+> This is a fork of [Simplex](https://github.com/BlockstreamResearch/smplx) by Blockstream Research that works with Sequentia networks only: it speaks Sequentia's transaction encoding, and refuses the Liquid and Elements networks at runtime with a message that says so. For Liquid, use upstream Simplex. [SEQUENTIA.md](SEQUENTIA.md) says what differs on Sequentia and how to use it there.
 
 ## What
 
@@ -25,26 +20,29 @@ Simplex is a Rust-based, comprehensive development framework for [Simplicity](ht
 
 ## Installation
 
+Build the `simplex` command line from a clone of this repository:
+
 ```bash
-curl -L https://smplx.simplicity-lang.org | bash
-simplexup
+git clone https://github.com/ConcatenaLabs/smplx.git
+cd smplx
+cargo build --release -p smplx-cli
 ```
 
-See the [simplexup manual](simplexup/README.md) for more details.
+The binary is `target/release/simplex`; put it on your `PATH`. `simplex test` also needs [cargo-nextest](https://nexte.st).
+
+`simplexup` and the `smplx-std` crate on crates.io install upstream Simplex, which does not speak Sequentia's transaction encoding.
 
 ## Getting started
 
-Add `smplx-std` dependency to cargo:
-
-```bash
-cargo add --dev smplx-std
-```
+Depend on this repository's `smplx-std`, with the `elements` patch that gives it Sequentia's transaction encoding. [SEQUENTIA.md](SEQUENTIA.md#using-it-in-a-project) gives the lines to add to `Cargo.toml`.
 
 Optionally, initialize a new project:
 
 ```bash
 simplex init <name>
 ```
+
+The `Cargo.toml` it writes names `smplx-std` from crates.io; replace that dependency with the lines from SEQUENTIA.md.
 
 ## Usage
 
@@ -123,7 +121,7 @@ Simplex CLI provides the following commands:
 - `simplex install <dep>` - Installs SimplicityHL dependencies. Without a `<dep>` provided, installs everything listed in the `[dependencies]` config section. With one or more `<dep>` arguments, appends new entries to the config and then installs everything. The bare name `std` pins the latest `SimplicityHL` [standard library](https://github.com/BlockstreamResearch/simplicityhl-std) release.
 - `simplex build` - Generates simplicity artifacts.
 - `simplex regtest` - Starts a local Sequentia chain: a Bitcoin regtest parent and a Sequentia node anchored to it.
-- `simplex test` - Runs Simplex tests. It runs them with `smplx-nextest`, which `simplexup` installs; without it, a stock `cargo-nextest` on `PATH` serves, and `SIMPLEX_NEXTEST` names any other.
+- `simplex test` - Runs Simplex tests under `smplx-nextest` when it is on `PATH`, else under a stock `cargo-nextest`; `SIMPLEX_NEXTEST` names any other.
 - `simplex clean` - Cleans up generated artifacts.
 
 To view the available options, run the help command:
@@ -138,21 +136,7 @@ Check out the complete project examples in the `examples` directory to learn mor
 
 ## Contributing
 
-We are open to any mind-blowing ideas! Please take a look at our [contributing guidelines](CONTRIBUTING.md) to get involved.
-
-## Future work
-
-- [x] SimplicityHL storage compatibility.
-- [x] SimplicityHL dependencies management.
-- [ ] SDK support for confidential assets, taproot signer, and custom witness signatures.
-- [ ] SimplicityHL contracts fuzz testing.
-- [ ] SimplicityHL contracts static analyzer.
-- [ ] Local regtest 10x speedup.
-- [ ] Regtest cheat codes.
-- [ ] Browser compatibility.
-- [ ] Comprehensive documentation.
-
-Check out the full roadmap [here](https://github.com/orgs/BlockstreamResearch/projects/3).
+Open issues and pull requests for this fork on [ConcatenaLabs/smplx](https://github.com/ConcatenaLabs/smplx). A change that is not specific to Sequentia belongs upstream as well; upstream's [contributing guidelines](CONTRIBUTING.md) describe how Blockstream Research takes them.
 
 ## License
 

@@ -1,7 +1,7 @@
 # Simplex on Sequentia
 
-This repository is Simplex, Blockstream Research's framework for Simplicity
-contracts, with support for [Sequentia](https://github.com/ConcatenaLabs/Sequentia):
+This repository is a fork of [Simplex](https://github.com/BlockstreamResearch/smplx),
+Blockstream Research's framework for Simplicity contracts, with support for [Sequentia](https://github.com/ConcatenaLabs/Sequentia):
 a Bitcoin sidechain for asset tokenization and disintermediated exchanges, forked
 from Elements, on which Simplicity is active. The upstream [README](README.md) describes Simplex;
 this page covers what is different on Sequentia and how to use it.

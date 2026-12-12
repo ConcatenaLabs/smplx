@@ -2,6 +2,8 @@
 
 Install, update, and manage Simplex with ease.
 
+> `simplexup` installs upstream Simplex from BlockstreamResearch/smplx. To use this fork on Sequentia, build it from source as the [README](../README.md#installation) describes.
+
 ## Installing
 
 Download simplexup:
