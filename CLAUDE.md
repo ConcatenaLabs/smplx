@@ -1,8 +1,9 @@
 # Working on smplx (Sequentia's copy)
 
 Notes for AI coding agents and new contributors. [README.md](README.md) is
-upstream's description of Simplex; [SEQUENTIA.md](SEQUENTIA.md) says what this
-copy adds for Sequentia and how to use it. Node and consensus conventions live in
+upstream's description of Simplex, with how to build and use this fork;
+[SEQUENTIA.md](SEQUENTIA.md) says what this copy adds for Sequentia and how to
+use it. Node and consensus conventions live in
 the [`Sequentia`](https://github.com/ConcatenaLabs/Sequentia) repository.
 
 ## How this repository relates to upstream
