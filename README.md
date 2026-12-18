@@ -136,7 +136,7 @@ Check out the complete project examples in the `examples` directory to learn mor
 
 ## Contributing
 
-Open issues and pull requests for this fork on [ConcatenaLabs/smplx](https://github.com/ConcatenaLabs/smplx). A change that is not specific to Sequentia belongs upstream as well; upstream's [contributing guidelines](CONTRIBUTING.md) describe how Blockstream Research takes them.
+Open issues and pull requests for this fork on [ConcatenaLabs/smplx](https://github.com/ConcatenaLabs/smplx); see [SEQUENTIA.md](SEQUENTIA.md#working-on-this-fork) for fork conventions and pre-PR checks. A change that is not specific to Sequentia belongs upstream as well; upstream's [contributing guidelines](CONTRIBUTING.md) describe how Blockstream Research takes them.
 
 ## License
 

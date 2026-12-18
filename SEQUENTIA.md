@@ -179,8 +179,10 @@ its fee will be, in atoms of the asset the fee is paid in, before the signer
 makes the signatures that count. It works on a draft: the same inputs,
 programs, padding and outputs, with placeholder amounts in the change and fee
 outputs. Nothing whose size changes is left to signing: a Schnorr signature is
-64 bytes, every ECDSA signature the signer makes is 71 with its sighash byte,
-and a program's pruned form and padding do not depend on its signature. So
+64 bytes, every ECDSA signature the signer makes is ground to 71 bytes with its
+sighash byte (plain low-R signing produces 70 or 71 bytes, which can leave a
+draft fee one weight unit short), and a program's pruned form and padding do not
+depend on its signature. So
 `finalize_strict(&tx, fee_rate)` returns a transaction of exactly the estimated
 weight, with exactly the estimated fee, and the signer refuses one that would
 weigh more than its fee was set for. The estimate also lists each Simplicity
@@ -218,7 +220,8 @@ parity gate on this repository's `Cargo.lock` against the node's `src/simplicity
 every C file, and every jet's name, cost and commitment root, must match. It also
 runs `scripts/check-simplicity-pins.sh`, which requires `simplicityhl`,
 `simplicity-lang` and `simplicity-sys` to be the versions `sequentia-contracts`
-pins. To run both by hand, with the two repositories checked out beside this one:
+pins (a different compiler version moves commitment roots, and with them
+addresses). To run both by hand, with the two repositories checked out beside this one:
 
 ```sh
 python3 ../sequentia-contracts/parity/parity_gate.py --node ../Sequentia/src/simplicity --manifest-path Cargo.toml
@@ -275,3 +278,60 @@ the traps bite contracts written here:
 
 [`sequentia-contracts`](https://github.com/ConcatenaLabs/sequentia-contracts)
 lints both, and carries the audited helpers and the contract descriptor.
+
+## Working on this fork
+
+### Upstream history and commits
+
+- `master` carries upstream's history (`BlockstreamResearch/smplx`, from the
+  release tag it is based on) unaltered, with Sequentia's commits on top, merged
+  through pull requests with merge commits so each commit stays whole. Keep that
+  set small and rebaseable: to move to a new upstream release, replay the commits
+  after the old tag onto the new one, run the checks below, and land the result
+  through a pull request.
+- Keep generic commits (useful upstream, such as a fee-asset setting, the
+  RPC-only provider, or configurable binaries) apart from Sequentia-specific
+  ones (the patched `elements`, the networks, the regtest chain). Never mix the
+  two in one commit, so generic commits can be offered upstream as they are.
+- When updating the SWK commit of the `elements` patch, update it in every place
+  it appears (`Cargo.toml`, `examples/basic/Cargo.toml`, and `SEQUENTIA.md`)
+  together.
+
+### Invariants to preserve
+
+- **No fee fallback.** On Sequentia the policy asset (the Sequence token) is one
+  fee asset among equals, and a mainnet node accepts none until its operator
+  lists them. Never default fees or sends to the policy asset.
+- **Explicit by default.** Change on Sequentia stays explicit unless a
+  confidential input forces a blinded output; do not make confidentiality the
+  default.
+- **Simplicity active from genesis on test chains.** A test chain requires
+  `-evbparams=simplicity:-1:::`. The form `simplicity:0:::` activates only at
+  height 384, leaving Simplicity outputs spendable by anyone until then.
+- **Fixed-length ECDSA signatures and pre-signing padding.** Keep ECDSA
+  signatures ground to 71 bytes with their sighash byte so weight estimates
+  match final transactions, and keep every input's annex in place before signing
+  (`[placeholder, annex]` for unsigned inputs, read via
+  `program::bip341_annexes`).
+- **Sequentia only.** Every entry point refuses Liquid and Elements networks,
+  and an RPC node is identified by asking it (`getfeeexchangerates`), never from
+  a configuration key.
+- **Separated key accounts and valued dust threshold.** Keep contract keys under
+  `m/8383h/{coin}h/0h` separate from wallet keys under `m/84h/{coin}h/0h`, and
+  keep change at or above the node's dust threshold in the fee asset's atoms.
+- **Pinned compiler and Simplicity libraries.** Keep `simplicityhl`,
+  `simplicity-lang`, and `simplicity-sys` aligned with `sequentia-contracts` and
+  the node's `src/simplicity` so commitment roots, addresses, and cost bounds
+  match.
+
+### Before opening a pull request
+
+```sh
+cargo fmt --all --check
+RUSTFLAGS=-Dwarnings cargo clippy --workspace --all-targets --all-features
+cargo test --workspace --all-features
+scripts/sequentia-example.sh /path/to/sequentiad
+```
+
+The last command needs a built `sequentiad` and `cargo-nextest`; it starts and
+stops its own nodes and leaves nothing running.
