@@ -337,6 +337,7 @@ lints both, and carries the audited helpers and the contract descriptor.
 cargo fmt --all --check
 RUSTFLAGS=-Dwarnings cargo clippy --workspace --all-targets --all-features
 cargo test --workspace --all-features
+simplexup/tests/simplexup_test.sh
 scripts/sequentia-example.sh /path/to/sequentiad
 ```
 

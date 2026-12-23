@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Stands in for curl in the simplexup tests: the real curl, with the options it was given, sent
+# to the local fixture server in place of the HTTPS host it was asked for. What happens on an
+# HTTP error is therefore curl's own doing, under the options the script under test chose.
+set -euo pipefail
+
+args=()
+skip=false
+
+for arg in "$@"; do
+  if $skip; then
+    skip=false
+    continue
+  fi
+
+  case $arg in
+    # The fixture server speaks plain HTTP.
+    --proto) skip=true ;;
+    --tlsv1.2) ;;
+    https://*)
+      printf '%s\n' "$arg" >> "$FIXTURE_DIR/urls"
+      args+=("$FIXTURE_URL/${arg#https://}")
+      ;;
+    *) args+=("$arg") ;;
+  esac
+done
+
+exec "$REAL_CURL" "${args[@]}"

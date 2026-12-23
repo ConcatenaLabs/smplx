@@ -3,22 +3,34 @@ set -eo pipefail
 
 # NOTE: if you make modifications to this script, please increment the version number.
 # WARNING: the SemVer pattern: major.minor.patch must be followed as we use it to determine if the script is up to date.
-SIMPLEXUP_INSTALLER_VERSION="0.0.6"
+SIMPLEXUP_INSTALLER_VERSION="0.0.7"
 
 BASE_DIR=${XDG_CONFIG_HOME:-$HOME}
 SIMPLEX_DIR=${SIMPLEX_DIR:-"$BASE_DIR/.simplex"}
 SIMPLEX_VERSIONS_DIR="$SIMPLEX_DIR/versions"
 SIMPLEX_BIN_DIR="$SIMPLEX_DIR/bin"
-SIMPLEX_BIN_URL="https://raw.githubusercontent.com/BlockstreamResearch/smplx/master/simplexup/simplexup"
+SIMPLEX_BIN_URL="https://raw.githubusercontent.com/ConcatenaLabs/smplx/master/simplexup/simplexup"
 SIMPLEX_BIN_PATH="$SIMPLEX_BIN_DIR/simplexup"
-SIMPLEXUP_IGNORE_VERIFICATION=false
-DEFAULT_SIMPLEX_REPO="BlockstreamResearch/smplx"
+SIMPLEXUP_SKIP_VERIFY=false
+DEFAULT_SIMPLEX_REPO="ConcatenaLabs/smplx"
+
+# A release's binaries are attested by the workflow that builds them, which signs with the
+# identity GitHub Actions gives it. Both are checked when a release is verified.
+RELEASE_WORKFLOW=".github/workflows/release.yml"
+ACTIONS_OIDC_ISSUER="https://token.actions.githubusercontent.com"
+
+# HTTPS only, and an HTTP error (a 404, a 5xx) is a failure rather than a page to save.
+CURL_OPTS=(--proto '=https' --tlsv1.2 -fsSL)
 
 SMPLX_BIN_NAME="simplex"
 DEP_BINS=()
 BINS=("${SMPLX_BIN_NAME}")
 HASH_NAMES=()
 HASH_VALUES=()
+VERIFIER=""
+COSIGN_BUNDLE_FORMAT=()
+TMP_DIR=""
+ATTESTATION_BUNDLE=""
 
 main() {
   need_cmd git
@@ -35,8 +47,11 @@ main() {
       -r|--repo)        shift; SIMPLEX_REPO=$1;;
       -i|--install)     shift; SIMPLEX_VERSION=$1;;
       -l|--list)        shift; list;;
-      -u|--use)         shift; SIMPLEX_VERSION=$1; use;;
-      -f|--force)       SIMPLEXUP_IGNORE_VERIFICATION=true;;
+      -u|--use)         shift; SIMPLEX_VERSION=$1; use; exit 0;;
+      --insecure-skip-verify) SIMPLEXUP_SKIP_VERIFY=true;;
+      -f|--force)
+        err "--force no longer skips verification. To install binaries without verifying them, pass --insecure-skip-verify"
+        ;;
       --arch)           shift; SIMPLEX_ARCH=$1;;
       --platform)       shift; SIMPLEX_PLATFORM=$1;;
       -h|--help)
@@ -59,9 +74,23 @@ main() {
   # Default to Simplex repo
   SIMPLEX_REPO=${SIMPLEX_REPO:-$DEFAULT_SIMPLEX_REPO}
 
+  # The repository is part of every URL fetched and of the identity a release is verified against.
+  if ! [[ "$SIMPLEX_REPO" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ]] || [[ "${SIMPLEX_REPO#*/}" =~ ^\.+$ ]]; then
+    err "invalid repository '${SIMPLEX_REPO}': expected <owner>/<name>"
+  fi
+
   # Install by downloading binaries
-  LATEST_TAG=$(latest_tag)
+  LATEST_TAG=$(latest_tag) || LATEST_TAG=""
+
+  if [ -z "$SIMPLEX_VERSION" ] && [ -z "$LATEST_TAG" ]; then
+    err "no release found in ${SIMPLEX_REPO}. Name a version with --install, or build Simplex from source"
+  fi
+
   SIMPLEX_VERSION=$(add_v_prefix "${SIMPLEX_VERSION:-$LATEST_TAG}")
+
+  if ! [[ "$SIMPLEX_VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+    err "invalid version '${SIMPLEX_VERSION}'"
+  fi
 
   # Resolve dependency binaries based on the version (populates DEP_BINS and BINS)
   local trimmed_version=${SIMPLEX_VERSION#v}
@@ -91,7 +120,8 @@ main() {
   local BINS_TO_DOWNLOAD=("${SMPLX_BIN_NAME}" "${DEP_BINS[@]}")
 
   if [[ -n "$SIMPLEX_COMMIT" ]]; then
-    local author="$(echo "${SIMPLEX_REPO}" | cut -d'/' -f1 -)"
+    local author
+    author="$(echo "${SIMPLEX_REPO}" | cut -d'/' -f1 -)"
     BINS_TO_DOWNLOAD=("${DEP_BINS[@]}")
 
     install_simplex_from_commit "${SIMPLEX_COMMIT}" "${author}" "${GITHUB_REPO_URL}" "${version_dir}"
@@ -100,169 +130,66 @@ main() {
 
   BINS_LIST_UX=$(form_str_list "${BINS_TO_DOWNLOAD[@]}")
 
-  # If `--force` is set, skip the SHA verification.
-  if [ "$SIMPLEXUP_IGNORE_VERIFICATION" = false ]; then
-    # Check if the version is already installed by downloading the attestation file.
+  # Everything fetched lands here first, and is removed when the installer exits.
+  TMP_DIR="$(mktemp -d 2>/dev/null)" || err "failed to create temp dir"
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  ATTESTATION_BUNDLE="$TMP_DIR/simplex-attestation.sigstore.json"
+
+  if [ "$SIMPLEXUP_SKIP_VERIFY" = true ]; then
+    warn "--insecure-skip-verify is set: $BINS_LIST_UX will be installed WITHOUT verifying their hashes or the release's signed attestation"
+  else
+    # Nothing is installed that cannot be verified, so the means to verify come first: a tool
+    # that checks the attestation's signature, and the attestation itself.
+    select_verifier
+    fetch_attestation
+
+    # Check if the version is already installed: its binaries pass the same verification.
     say "checking if $BINS_LIST_UX for $SIMPLEX_VERSION version are already installed"
 
-    # Create a temporary directory to store the attestation link and artifact.
-    tmp_dir="$(mktemp -d 2>/dev/null)" || err "failed to create temp dir"
-    tmp="$tmp_dir/attestation.txt"
-    ensure download "$ATTESTATION_URL" "$tmp"
-
-    # Read the first line of the attestation file to get the artifact link.
-    # The first line should contain the link to the attestation artifact.
-    attestation_artifact_link="$(head -n1 "$tmp" | tr -d '\r')"
-    attestation_missing=false
-
-    # If the attestation artifact link is empty or the file contains 'Not Found',
-    # we consider the attestation missing and skip the SHA verification.
-    if [ -z "$attestation_artifact_link" ] || grep -q 'Not Found' "$tmp"; then
-      attestation_missing=true
-    fi
-
-    # Clean up the temporary attestation file.
-    rm -f "$tmp"
-
-    if $attestation_missing; then
-      say "no attestation found for this release, skipping SHA verification"
-    else
-      say "found attestation for $SIMPLEX_VERSION version, downloading attestation artifact, checking..."
-
-      # Download the attestation artifact JSON file.
-      tmp="$tmp_dir/simplex-attestation.sigstore.json"
-      ensure download "${attestation_artifact_link}/download" "$tmp"
-
-      # Extract the payload from the JSON file.
-      payload_b64=$(awk '/"payload":/ {gsub(/[",]/, "", $2); print $2; exit}' "$tmp")
-      payload_json=$(printf '%s' "$payload_b64" | base64 -d 2>/dev/null || printf '%s' "$payload_b64" | base64 -D)
-
-      # Extract the names and hashes from the payload JSON.
-      # The payload is expected to be a JSON array of objects with "name" and "sha256" fields.
-      while read -r name_line && read -r sha_line; do
-        name=$(echo "$name_line" | sed -nE 's/.*"name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p')
-        sha=$(echo "$sha_line" | sed -nE 's/.*"sha256"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/p')
-
-        if [ -n "$name" ] && [ -n "$sha" ]; then
-          HASH_NAMES+=("$name")
-          HASH_VALUES+=("$sha")
-        fi
-      done < <(echo "$payload_json" | tr '{}' '\n' | grep -E '"name"|sha256')
-
-      # Clean up the temporary attestation artifact.
-      # The hashes are now stored in the HASHES associative array.
-      rm -f "$tmp"
-
-      # Check if the binaries are already installed and match the expected hashes.
-      # If they do, skip the download.
-      all_match=true
-
-      for bin in "${BINS_TO_DOWNLOAD[@]}"; do
-        expected=""
-
-        for i in "${!HASH_NAMES[@]}"; do
-          if [ "${HASH_NAMES[$i]}" = "$bin" ]; then
-            expected="${HASH_VALUES[$i]}"
-            break
-          fi
-        done
-
-        path="$version_dir/$bin"
-
-        if [ -z "$expected" ] || [ ! -x "$path" ]; then
-          all_match=false
-          break
-        fi
-
-        actual=$(compute_sha256 "$path")
-
-        if [ "$actual" != "$expected" ]; then
-          all_match=false
-          break
-        fi
-      done
-
-      if $all_match; then
-        say "version $SIMPLEX_VERSION already installed and verified (for $BINS_LIST_UX), activating..."
-        use
-        say "done!"
-        exit 0
-      fi
+    if installed_bins_verified "$version_dir" "${BINS_TO_DOWNLOAD[@]}"; then
+      say "version $SIMPLEX_VERSION already installed and verified (for $BINS_LIST_UX), activating..."
+      use
+      say "done!"
+      exit 0
     fi
 
     # If we reach here, we need to download the binaries.
-    say "binaries not found or do not match expected hashes, downloading new binaries"
+    say "binaries not found or do not match the attestation, downloading new binaries"
   fi
 
   # Download and extract the binaries archive
   say "downloading $BINS_LIST_UX for $SIMPLEX_VERSION version"
 
-  tmp_dir="$(mktemp -d 2>/dev/null)" || err "failed to create temp dir"
-  tmp_tar="$tmp_dir/simplex.tar.gz"
+  local tmp_tar="$TMP_DIR/simplex.tar.gz"
+  local unpack_dir="$TMP_DIR/unpacked"
+  ensure mkdir -p "$unpack_dir"
 
-  ensure download "$BIN_ARCHIVE_URL" "$tmp_tar"
+  download "$BIN_ARCHIVE_URL" "$tmp_tar" || err "failed to download $BIN_ARCHIVE_URL"
   # Make sure it's a valid tar archive.
   ensure tar tf "$tmp_tar" 1> /dev/null
-  ensure tar -C "$tmp_dir" -xvf "$tmp_tar"
+  # Only the binaries to install are unpacked, and only into the temporary directory.
+  ensure tar -C "$unpack_dir" -xf "$tmp_tar" "${BINS_TO_DOWNLOAD[@]}"
 
-  for bin in "${BINS_TO_DOWNLOAD[@]}"; do
-    mv "$tmp_dir/$bin" "$version_dir/$bin"
-  done
-  rm -rf "$tmp_dir"
-
-  if [ "$SIMPLEXUP_IGNORE_VERIFICATION" = true ]; then
-    say "skipped SHA verification for downloaded binaries due to --force flag"
+  if [ "$SIMPLEXUP_SKIP_VERIFY" = true ]; then
+    warn "skipped verification of the downloaded binaries due to --insecure-skip-verify"
   else
-    # Verify the downloaded binaries against the attestation file.
-    # If the attestation file was not found or is empty, we skip the verification.
-    if $attestation_missing; then
-      say "no attestation found for these binaries, skipping SHA verification for downloaded binaries"
-    else
-      say "verifying downloaded binaries against the attestation file"
+    # Verify the downloaded binaries against the attestation before any of them is installed.
+    say "verifying downloaded binaries against the attestation"
 
-      failed=false
+    local failed=false
 
-      for bin in "${BINS_TO_DOWNLOAD[@]}"; do
-        expected=""
+    for bin in "${BINS_TO_DOWNLOAD[@]}"; do
+      verify_binary "$bin" "$unpack_dir/$bin" || failed=true
+    done
 
-        for i in "${!HASH_NAMES[@]}"; do
-          if [ "${HASH_NAMES[$i]}" = "$bin" ]; then
-            expected="${HASH_VALUES[$i]}"
-            break
-          fi
-        done
-
-        path="$SIMPLEX_VERSIONS_DIR/$SIMPLEX_VERSION/$bin"
-
-        if [ -z "$expected" ]; then
-          say "no expected hash for $bin"
-          failed=true
-          continue
-        fi
-
-        if [ ! -x "$path" ]; then
-          say "binary $bin not found at $path"
-          failed=true
-          continue
-        fi
-
-        actual=$(compute_sha256 "$path")
-
-        if [ "$actual" != "$expected" ]; then
-          say "$bin hash verification failed:"
-          say "  expected: $expected"
-          say "  actual:   $actual"
-          failed=true
-        else
-          say "$bin verified ✓"
-        fi
-      done
-
-      if $failed; then
-        err "one or more binaries failed post-installation verification"
-      fi
+    if $failed; then
+      err "one or more binaries failed verification: none of them was installed"
     fi
   fi
+
+  for bin in "${BINS_TO_DOWNLOAD[@]}"; do
+    ensure mv "$unpack_dir/$bin" "$version_dir/$bin"
+  done
 
   use
 
@@ -277,6 +204,10 @@ Install, update, and manage Simplex with ease.
 
 By default, the latest stable version is installed from built binaries.
 
+Built binaries are installed only once they are verified: the release's signed build
+attestation is checked with cosign or the GitHub CLI (gh attestation verify), one of
+which must be installed, and each binary's SHA-256 is checked against it.
+
 USAGE:
     simplexup <OPTIONS>
 
@@ -289,9 +220,11 @@ OPTIONS:
     -l, --list      List versions installed from built binaries
     -u, --use       Use a specific installed version from built binaries
     -r, --repo      Build and install from a remote GitHub repo (uses default branch if no other options are set)
-    -f, --force     Skip SHA verification for downloaded binaries (INSECURE - use with caution)
     --arch          Install a specific architecture (supports amd64 and arm64)
     --platform      Install a specific platform (supports linux and darwin)
+    --insecure-skip-verify
+                    Install binaries without verifying their hashes or the release's
+                    signed attestation (INSECURE - use with caution)
 EOF
 }
 
@@ -307,10 +240,10 @@ update() {
 
   # Download the new version.
   tmp_file="$(mktemp)"
-  ensure download "$SIMPLEX_BIN_URL" "$tmp_file"
+  download "$SIMPLEX_BIN_URL" "$tmp_file" || err "failed to download $SIMPLEX_BIN_URL"
 
   # Extract new version from downloaded file.
-  new_version=$(cat "$tmp_file" | extract_installer_version)
+  new_version=$(extract_installer_version < "$tmp_file") || new_version=""
 
   # If the new version could not be determined, exit gracefully.
   # This prevents from upgrading to an empty or invalid version.
@@ -338,7 +271,7 @@ update() {
 
 list() {
   if [ -d "$SIMPLEX_VERSIONS_DIR" ]; then
-    for VERSION in $SIMPLEX_VERSIONS_DIR/*; do
+    for VERSION in "$SIMPLEX_VERSIONS_DIR"/*; do
       say "${VERSION##*/}"
 
       for bin in "${BINS[@]}"; do
@@ -403,7 +336,6 @@ to allow the newly installed version to take precedence!
 EOF
       fi
     done
-    exit 0
   else
     err "version $SIMPLEX_VERSION not installed"
   fi
@@ -427,7 +359,184 @@ tolower() {
 }
 
 compute_sha256() {
-  shasum -a 256 "$1" | awk '{print $1}'
+  if check_cmd sha256sum; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+decode_base64() {
+  printf '%s' "$1" | base64 -d 2>/dev/null || printf '%s' "$1" | base64 -D
+}
+
+# Picks the tool that checks the signature of a release's attestation: cosign, else the GitHub
+# CLI. Without one a release cannot be verified, and is not installed.
+select_verifier() {
+  if ! check_cmd sha256sum && ! check_cmd shasum; then
+    err "need 'sha256sum' or 'shasum' to verify the binaries (command not found)"
+  fi
+
+  if check_cmd cosign; then
+    VERIFIER="cosign"
+
+    # An attestation is a Sigstore bundle: the only format cosign 3 reads, and one cosign 2
+    # reads when told to. A cosign that lists the flag needs it.
+    if grep -q -- '--new-bundle-format' <<< "$(cosign verify-blob-attestation --help 2>&1)"; then
+      COSIGN_BUNDLE_FORMAT=(--new-bundle-format)
+    fi
+  elif check_cmd gh && gh attestation verify --help >/dev/null 2>&1; then
+    VERIFIER="gh"
+  else
+    err "cannot verify the release: neither 'cosign' nor a GitHub CLI with 'gh attestation verify' is installed. Install cosign (https://docs.sigstore.dev/cosign/system_config/installation/) or gh (https://cli.github.com/). To install without verifying the binaries, pass --insecure-skip-verify"
+  fi
+}
+
+# The certificate identity a release of $SIMPLEX_REPO is signed with: its release workflow.
+signer_identity_regexp() {
+  local workflow="${SIMPLEX_REPO}/${RELEASE_WORKFLOW}"
+
+  printf '^https://github\\.com/%s@refs/.+$' "${workflow//./\\.}"
+}
+
+# Downloads the release's attestation, the Sigstore bundle its `.attestation.txt` points at,
+# into $ATTESTATION_BUNDLE, and reads the binaries it names. A release without one is refused.
+fetch_attestation() {
+  local pointer="$TMP_DIR/attestation.txt"
+  local link
+  local link_pattern="^https://github\\.com/${SIMPLEX_REPO//./\\.}/attestations/[0-9]+\$"
+
+  say "downloading the attestation for $SIMPLEX_VERSION version"
+
+  download "$ATTESTATION_URL" "$pointer" \
+    || err "no attestation found for this release at $ATTESTATION_URL: refusing to install unverified binaries. To install without verifying them, pass --insecure-skip-verify"
+
+  # The first line of the attestation file is the link to the attestation, which is one of the
+  # repository the binaries are released from.
+  link="$(head -n1 "$pointer" | tr -d '\r')"
+
+  if ! [[ "$link" =~ $link_pattern ]]; then
+    err "the attestation file of this release does not link to an attestation of ${SIMPLEX_REPO}: refusing to install unverified binaries"
+  fi
+
+  download "${link}/download" "$ATTESTATION_BUNDLE" \
+    || err "failed to download the attestation from ${link}: refusing to install unverified binaries"
+
+  load_attested_hashes
+}
+
+# Reads the names and SHA-256 hashes of the binaries the attestation covers, the subjects of the
+# statement in its bundle, into HASH_NAMES and HASH_VALUES.
+load_attested_hashes() {
+  local payload_b64 payload_json name sha
+
+  HASH_NAMES=()
+  HASH_VALUES=()
+
+  payload_b64=$(jq -r '.dsseEnvelope.payload // empty' "$ATTESTATION_BUNDLE" 2>/dev/null) || payload_b64=""
+  payload_json=$(decode_base64 "$payload_b64" 2>/dev/null) || payload_json=""
+
+  while IFS=$'\t' read -r name sha; do
+    if [ -n "$name" ] && [[ "$sha" =~ ^[0-9a-f]{64}$ ]]; then
+      HASH_NAMES+=("$name")
+      HASH_VALUES+=("$sha")
+    fi
+  done < <(printf '%s' "$payload_json" | jq -r '.subject[]? | [.name, .digest.sha256] | @tsv' 2>/dev/null)
+
+  if [ "${#HASH_NAMES[@]}" -eq 0 ]; then
+    err "the attestation of this release names no binaries: refusing to install unverified binaries"
+  fi
+}
+
+# Prints the SHA-256 the attestation gives for the binary named $1.
+attested_hash() {
+  local i
+
+  for i in "${!HASH_NAMES[@]}"; do
+    if [ "${HASH_NAMES[$i]}" = "$1" ]; then
+      printf '%s' "${HASH_VALUES[$i]}"
+      return 0
+    fi
+  done
+
+  return 1
+}
+
+# Checks with $VERIFIER that $ATTESTATION_BUNDLE is a build provenance attestation of the file
+# $1, signed by the release workflow of $SIMPLEX_REPO on GitHub Actions.
+verify_provenance() {
+  local artifact=$1
+  local output
+
+  case $VERIFIER in
+    cosign)
+      output=$(cosign verify-blob-attestation \
+        --bundle "$ATTESTATION_BUNDLE" \
+        "${COSIGN_BUNDLE_FORMAT[@]}" \
+        --type slsaprovenance1 \
+        --certificate-oidc-issuer "$ACTIONS_OIDC_ISSUER" \
+        --certificate-identity-regexp "$(signer_identity_regexp)" \
+        "$artifact" 2>&1) && return 0
+      ;;
+    gh)
+      output=$(gh attestation verify "$artifact" \
+        --repo "$SIMPLEX_REPO" \
+        --signer-workflow "${SIMPLEX_REPO}/${RELEASE_WORKFLOW}" \
+        --bundle "$ATTESTATION_BUNDLE" 2>&1) && return 0
+      ;;
+    *)
+      output="no verifier selected"
+      ;;
+  esac
+
+  printf '%s\n' "$output" >&2
+
+  return 1
+}
+
+# Verifies the binary named $1 at $2: its SHA-256 is the one the attestation gives for that name,
+# and the attestation is a signed one of this very file by the release workflow.
+verify_binary() {
+  local name=$1
+  local path=$2
+  local expected actual
+
+  if ! expected=$(attested_hash "$name"); then
+    say "no attested hash for $name"
+    return 1
+  fi
+
+  if [ ! -f "$path" ] || [ -L "$path" ] || [ ! -x "$path" ]; then
+    say "binary $name not found at $path"
+    return 1
+  fi
+
+  actual=$(compute_sha256 "$path") || actual=""
+
+  if [ "$actual" != "$expected" ]; then
+    say "$name hash verification failed:"
+    say "  expected: $expected"
+    say "  actual:   $actual"
+    return 1
+  fi
+
+  if ! verify_provenance "$path"; then
+    say "$name attestation verification failed: the attestation is not a signed one of this binary by ${SIMPLEX_REPO}'s release workflow"
+    return 1
+  fi
+
+  say "$name verified ✓"
+}
+
+# Whether every binary named after the directory $1 is installed there and verifies.
+installed_bins_verified() {
+  local dir=$1
+  local bin
+  shift
+
+  for bin in "$@"; do
+    verify_binary "$bin" "$dir/$bin" >/dev/null 2>&1 || return 1
+  done
 }
 
 need_cmd() {
@@ -442,9 +551,7 @@ check_cmd() {
 
 latest_tag() {
   # Fetch the latest Simplex release tag name
-  LATEST_TAG=$(curl -fsSL "https://api.github.com/repos/$SIMPLEX_REPO/releases/latest" | jq -r .tag_name)
-
-  echo $LATEST_TAG
+  curl "${CURL_OPTS[@]}" "https://api.github.com/repos/$SIMPLEX_REPO/releases/latest" | jq -r '.tag_name // empty'
 }
 
 validate_tag_version() {
@@ -453,7 +560,7 @@ validate_tag_version() {
 
   say "Checking if version ${current_version} exists..."
 
-  if ! curl -IfsSL "https://github.com/${simplex_repo}/releases/tag/${current_version}" >/dev/null; then
+  if ! curl "${CURL_OPTS[@]}" -I "https://github.com/${simplex_repo}/releases/tag/${current_version}" >/dev/null; then
     err "Error: version '${current_version}' not found in ${simplex_repo} releases."
   fi
 }
@@ -497,7 +604,7 @@ extract_installer_version() {
 check_installer_up_to_date() {
   say "checking if simplexup is up to date..."
 
-  remote_version=$(curl -fsSL "$SIMPLEX_BIN_URL" | extract_installer_version)
+  remote_version=$(curl "${CURL_OPTS[@]}" "$SIMPLEX_BIN_URL" | extract_installer_version) || remote_version=""
 
   if [ -z "$remote_version" ]; then
     warn "Could not determine remote simplexup version. Skipping version check."
@@ -571,23 +678,28 @@ ensure() {
   if ! "$@"; then err "command failed: $*"; fi
 }
 
-# Downloads $1 into $2 or stdout
+# Downloads $1 into $2. An HTTP error is a failure, and leaves nothing at $2: a server's error
+# page is never taken for the file asked for.
 download() {
-  if [ -n "$2" ]; then
-    # output into $2
-    if check_cmd curl; then
-      curl -#o "$2" -L "$1"
-    else
-      wget --show-progress -qO "$2" "$1"
-    fi
+  local url=$1
+  local out=$2
+
+  if check_cmd curl; then
+    curl "${CURL_OPTS[@]}" -o "$out" "$url" && return 0
   else
-    # output to stdout
-    if check_cmd curl; then
-      curl -#L "$1"
-    else
-      wget --show-progress -qO- "$1"
+    # wget fails on an HTTP error by itself; plain HTTP is refused where it can be.
+    local wget_opts=(-q)
+
+    if grep -q -- '--https-only' <<< "$(wget --help 2>&1)"; then
+      wget_opts+=(--https-only)
     fi
+
+    wget "${wget_opts[@]}" -O "$out" "$url" && return 0
   fi
+
+  rm -f "$out"
+
+  return 1
 }
 
 install_simplex_from_commit() {
@@ -599,7 +711,8 @@ install_simplex_from_commit() {
   local out_dir=$4
 
   local simplex_version="simplex-${author}-${commit}"
-  local tmp_dir="$(mktemp -d 2>/dev/null)" || err "failed to create temp dir"
+  local tmp_dir
+  tmp_dir="$(mktemp -d 2>/dev/null)" || err "failed to create temp dir"
   ensure git clone --revision="${commit}" --depth=1 "${repo_url}" "${tmp_dir}"
 
   say "Installing Simplex version $simplex_version"
@@ -687,8 +800,8 @@ banner() {
 
 -~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-
 
-Repo       : https://github.com/BlockstreamResearch/smplx
-Contribute : https://github.com/BlockstreamResearch/smplx/blob/master/CONTRIBUTING.md
+Repo       : https://github.com/ConcatenaLabs/smplx
+Contribute : https://github.com/ConcatenaLabs/smplx/blob/master/CONTRIBUTING.md
 
 -~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-~-
 

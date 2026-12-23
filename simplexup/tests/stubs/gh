@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# Stands in for the GitHub CLI in the simplexup tests. It records how it was called, and accepts
+# `attestation verify` of a file whose SHA-256 the bundle's statement names: what gh checks once
+# the bundle's signature and its signer hold. When the test leaves a `reject-signature` file the
+# signature does not hold, and with a `gh-without-attestations` file this is a GitHub CLI from
+# before the `attestation` command.
+set -euo pipefail
+
+printf '%s\n' "$*" >> "$FIXTURE_DIR/gh"
+
+if [ "${1:-}" != "attestation" ] || [ "${2:-}" != "verify" ] || [ -e "$FIXTURE_DIR/gh-without-attestations" ]; then
+  echo "unknown command \"${1:-}\" for \"gh\"" >&2
+  exit 1
+fi
+shift 2
+
+bundle=""
+artifact=""
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    --help) exit 0 ;;
+    --bundle) bundle=$2; shift ;;
+    --repo|--signer-workflow) shift ;;
+    -*) echo "gh stub: unknown flag: $1" >&2; exit 2 ;;
+    *) artifact=$1 ;;
+  esac
+  shift
+done
+
+if [ -e "$FIXTURE_DIR/reject-signature" ]; then
+  echo "Error: verifying with issuer \"sigstore.dev\"" >&2
+  exit 1
+fi
+
+if command -v sha256sum >/dev/null; then
+  digest=$(sha256sum "$artifact" | cut -d' ' -f1)
+else
+  digest=$(shasum -a 256 "$artifact" | cut -d' ' -f1)
+fi
+
+payload=$(jq -r '.dsseEnvelope.payload' "$bundle")
+
+if ! printf '%s' "$payload" | base64 -d | jq -e --arg digest "$digest" 'any(.subject[]; .digest.sha256 == $digest)' >/dev/null; then
+  echo "Error: verifying with issuer \"sigstore.dev\"" >&2
+  exit 1
+fi
+
+echo "Verification succeeded!"
