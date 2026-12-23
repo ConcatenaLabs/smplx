@@ -25,7 +25,7 @@ const LIVE_CONFIRMATION_POLL: Duration = Duration::from_secs(2);
 
 /// How long [`RpcProvider`] waits for a confirmation on a live network: ten block intervals of
 /// the Sequentia testnet.
-const LIVE_CONFIRMATION_TIMEOUT: Duration = Duration::from_secs(600);
+const LIVE_CONFIRMATION_TIMEOUT: Duration = Duration::from_mins(10);
 
 /// A provider backed by a node's JSON-RPC interface alone, with no indexer.
 ///
