@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Stands in for a tool of the sandbox (`cp`, `mv`) in the simplexup tests, under that tool's name.
+# It is the real tool, whose path the test leaves in `real-<tool>`, but for one invocation: the
+# first whose arguments match the pattern the test leaves in `break-<tool>`. That one fails as
+# the tool does on a full disk, changes nothing, and is recorded in `broken-<tool>`.
+set -euo pipefail
+
+tool=${0##*/}
+plan="$FIXTURE_DIR/break-$tool"
+
+if [ -e "$plan" ]; then
+  pattern=$(cat "$plan")
+
+  # The pattern is one, and is matched as one.
+  # shellcheck disable=SC2053
+  if [[ "$*" == $pattern ]]; then
+    printf '%s\n' "$*" >> "$FIXTURE_DIR/broken-$tool"
+    rm -f "${plan:?}"
+    echo "$tool: No space left on device" >&2
+    exit 1
+  fi
+fi
+
+exec "$(cat "$FIXTURE_DIR/real-$tool")" "$@"

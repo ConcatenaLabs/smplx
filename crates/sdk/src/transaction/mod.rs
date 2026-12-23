@@ -11,7 +11,7 @@ pub mod tx_receipt;
 pub mod utxo;
 
 pub use change_output::ChangeOutput;
-pub use final_transaction::{FinalInput, FinalTransaction, IssuanceDetails};
+pub use final_transaction::{FeeDeltaOverflow, FinalInput, FinalTransaction, IssuanceDetails};
 pub use partial_input::{PartialInput, ProgramInput, RequiredSignature, SigMessage, TapscriptInput, TapscriptWitness};
 pub use partial_output::PartialOutput;
 pub use tx_receipt::TxReceipt;

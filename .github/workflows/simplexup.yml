@@ -1,0 +1,46 @@
+name: Simplexup
+
+# Lints simplexup and its install script, and runs their tests: both scripts
+# against a local copy of a release, with stand-ins for the verifiers. The
+# tests cover what the installer must refuse: a download that fails, a binary
+# that is not the attested one, whether downloaded or already installed, an
+# attestation whose signature does not hold, and a machine with nothing to
+# verify a release with. And what it must leave as it was: the installation
+# that worked, when an install or a switch of versions fails on the way.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+  pull_request:
+    branches:
+      - master
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  installer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Check syntax
+        run: |
+          for script in simplexup/simplexup simplexup/install simplexup/tests/simplexup_test.sh simplexup/tests/stubs/*; do
+            bash -n "$script"
+          done
+
+      - name: Lint
+        run: shellcheck simplexup/simplexup simplexup/install simplexup/tests/simplexup_test.sh simplexup/tests/stubs/*
+
+      - name: Test
+        run: simplexup/tests/simplexup_test.sh

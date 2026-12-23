@@ -41,7 +41,9 @@ pub trait ProgramTrait: DynClone {
     /// Constructs the Elements environment for a specified input index, PST, and network for further program execution.
     ///
     /// # Errors
-    /// Returns a `ProgramError` if the input index is out of bounds or if the script pubkey of the UTXO mismatches the expected program script.
+    /// Returns a `ProgramError` if the input index is out of bounds, if any input of the PST lacks
+    /// the output it spends (`witness_utxo`), or if the script pubkey of the UTXO mismatches the
+    /// expected program script.
     fn get_env(
         &self,
         pst: &PartiallySignedTransaction,
@@ -152,14 +154,33 @@ impl ProgramTrait for Program {
     ) -> Result<ElementsEnv<Arc<Transaction>>, ProgramError> {
         let genesis_hash = network.genesis_block_hash();
         let cmr = self.load()?.commit().cmr();
-        let utxos: Vec<TxOut> = pst.inputs().iter().filter_map(|x| x.witness_utxo.clone()).collect();
 
-        if utxos.len() <= input_index {
+        // A PSET counts its inputs in its global map and holds them in a list, and the two can
+        // be set apart in memory. Everything below indexes by the count, so a PSET whose count
+        // and list disagree is refused before anything is indexed.
+        pst.sanity_check()?;
+
+        if input_index >= pst.n_inputs() {
             return Err(ProgramError::UtxoIndexOutOfBounds {
                 input_index,
-                utxo_count: utxos.len(),
+                utxo_count: pst.n_inputs(),
             });
         }
+
+        // The environment holds one spent output per input, at that input's index. An input
+        // that lacks its own is refused rather than skipped: skipping it would move every later
+        // output down one place, and the program would run against another input's coin.
+        let utxos = pst
+            .inputs()
+            .iter()
+            .enumerate()
+            .map(|(index, input)| {
+                input
+                    .witness_utxo
+                    .clone()
+                    .ok_or(ProgramError::MissingSpentOutput(index))
+            })
+            .collect::<Result<Vec<TxOut>, _>>()?;
 
         let target_utxo = &utxos[input_index];
         let script_pubkey = self.get_tr_address(network).script_pubkey();
@@ -701,6 +722,130 @@ mod tests {
         ));
 
         assert!(program.get_env(&pst, 1, &network).is_ok());
+
+        // an index past the last input
+        assert!(matches!(
+            program.get_env(&pst, 2, &network).unwrap_err(),
+            ProgramError::UtxoIndexOutOfBounds {
+                input_index: 2,
+                utxo_count: 2
+            }
+        ));
+    }
+
+    /// An input without its spent output used to be skipped, so the outputs after it moved down
+    /// one place: the program at input 0 was checked against input 1's coin, and the environment
+    /// was built with fewer spent outputs than the transaction has inputs.
+    #[test]
+    fn an_input_without_its_spent_output_is_refused() {
+        let program = dummy_program();
+        let network = dummy_network();
+
+        let mut pst = PartiallySignedTransaction::new_v2();
+
+        pst.add_input(Input::default());
+        pst.add_input(Input {
+            witness_utxo: Some(TxOut {
+                asset: confidential::Asset::Explicit(dummy_asset_id(0xAA)),
+                value: confidential::Value::Explicit(1000),
+                script_pubkey: program.get_script_pubkey(&network),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        // Input 0 has no coin of its own, and is not given input 1's.
+        assert!(matches!(
+            program.get_env(&pst, 0, &network).unwrap_err(),
+            ProgramError::MissingSpentOutput(0)
+        ));
+        // Input 1 has its coin, but its environment needs every input's.
+        assert!(matches!(
+            program.get_env(&pst, 1, &network).unwrap_err(),
+            ProgramError::MissingSpentOutput(0)
+        ));
+
+        // The gap may be anywhere: here it follows the program's input.
+        pst.inputs_mut().swap(0, 1);
+
+        assert!(matches!(
+            program.get_env(&pst, 0, &network).unwrap_err(),
+            ProgramError::MissingSpentOutput(1)
+        ));
+
+        // With every spent output in place the environment is built.
+        pst.inputs_mut()[1].witness_utxo = Some(TxOut {
+            asset: confidential::Asset::Explicit(dummy_asset_id(0xAA)),
+            value: confidential::Value::Explicit(1000),
+            ..Default::default()
+        });
+
+        assert!(program.get_env(&pst, 0, &network).is_ok());
+    }
+
+    /// A PSET's global map counts its inputs, and its list holds them. With a count above the
+    /// list's length, an index the count allowed ran past the spent outputs and panicked.
+    #[test]
+    fn a_pset_whose_input_count_is_not_its_inputs_is_refused() {
+        use simplicityhl::elements::pset::Error as PsetError;
+
+        let program = dummy_program();
+        let network = dummy_network();
+        let script = program.get_script_pubkey(&network);
+
+        let one_input = make_pst_with_script(script.clone());
+        let mut two_inputs = make_pst_with_script(script.clone());
+        two_inputs.add_input(Input::default());
+
+        assert!(program.get_env(&one_input, 0, &network).is_ok());
+
+        // One input, counted as two: index 1 is within the count and past the list.
+        let mut overcounted = one_input.clone();
+        overcounted.global = two_inputs.global;
+        assert_eq!((overcounted.n_inputs(), overcounted.inputs().len()), (2, 1));
+
+        for input_index in 0..3 {
+            assert!(
+                matches!(
+                    program.get_env(&overcounted, input_index, &network),
+                    Err(ProgramError::TxExtraction(PsetError::InputCountMismatch))
+                ),
+                "input {input_index}"
+            );
+        }
+
+        // Two inputs, counted as one, and counted as none.
+        for global in [one_input.global.clone(), PartiallySignedTransaction::new_v2().global] {
+            let mut undercounted = make_pst_with_script(script.clone());
+            undercounted.add_input(Input {
+                witness_utxo: Some(TxOut::default()),
+                ..Default::default()
+            });
+            undercounted.global = global;
+            assert!(undercounted.n_inputs() < undercounted.inputs().len());
+
+            for input_index in 0..3 {
+                assert!(
+                    matches!(
+                        program.get_env(&undercounted, input_index, &network),
+                        Err(ProgramError::TxExtraction(PsetError::InputCountMismatch))
+                    ),
+                    "input {input_index}"
+                );
+            }
+        }
+
+        // The same holds of the outputs, which the transaction is extracted from.
+        let mut outputs_overcounted = one_input.clone();
+        let mut with_output = PartiallySignedTransaction::new_v2();
+        with_output.add_input(Input::default());
+        with_output.add_output(simplicityhl::elements::pset::Output::default());
+        outputs_overcounted.global = with_output.global;
+
+        assert!(matches!(
+            program.get_env(&outputs_overcounted, 0, &network),
+            Err(ProgramError::TxExtraction(PsetError::OutputCountMismatch))
+        ));
     }
 
     /// R3 finding 3: the Simplicity library reads any last witness item that starts with `0x50`

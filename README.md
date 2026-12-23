@@ -30,7 +30,7 @@ cargo build --release -p smplx-cli
 
 The binary is `target/release/simplex`; put it on your `PATH`. `simplex test` also needs [cargo-nextest](https://nexte.st).
 
-`simplexup` and the `smplx-std` crate on crates.io install upstream Simplex, which does not speak Sequentia's transaction encoding.
+The `smplx-std` crate on crates.io is upstream Simplex, which does not speak Sequentia's transaction encoding. [`simplexup`](simplexup/README.md) installs released builds of this fork, each verified against its signed build attestation; this fork has published none yet, so build from source.
 
 ## Getting started
 

@@ -29,6 +29,21 @@ pub const EXPLICIT_TOKEN_REISSUANCE_NONCE: [u8; 32] = {
     nonce
 };
 
+/// Error indicating that what a transaction's inputs carry of an asset, less what its outputs
+/// spend of it, is outside the range of one amount. A node holds an amount in a signed 64-bit
+/// integer, so no single change or fee output could carry such a difference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "The inputs and outputs of asset {asset} differ by {delta} atoms, which is outside the signed \
+     64-bit range of an amount"
+)]
+pub struct FeeDeltaOverflow {
+    /// The asset the difference was worked out in.
+    pub asset: AssetId,
+    /// The exact difference: inputs less outputs.
+    pub delta: i128,
+}
+
 /// A structure representing the details of token issuance and related metadata.
 #[derive(Debug, Clone)]
 pub struct IssuanceDetails {
@@ -149,6 +164,18 @@ impl FinalInput {
         }
 
         pst_input
+    }
+
+    /// The asset and amount this input carries: its unblinded secrets when it is confidential,
+    /// else its explicit fields.
+    ///
+    /// # Panics
+    /// Panics if the input is confidential and was not unblinded.
+    fn asset_and_amount(&self) -> (AssetId, u64) {
+        match self.partial_input.secrets {
+            Some(secrets) => (secrets.asset, secrets.value),
+            None => (self.partial_input.asset.unwrap(), self.partial_input.amount.unwrap()),
+        }
     }
 
     /// The nonce a reissuance from this input carries: see [`Self::to_input`].
@@ -406,46 +433,62 @@ impl FinalTransaction {
     /// The function considers the network's policy asset to determine which inputs
     /// and outputs contribute to the calculation.
     ///
+    /// # Errors
+    /// Returns [`FeeDeltaOverflow`] if the difference is outside the range of an `i64`.
+    ///
     /// # Panics
     /// Function will panic if the asset isn't unblinded correctly, and if PST input asset and amount is confidential.
-    #[must_use]
-    pub fn calculate_fee_delta(&self, network: &SimplicityNetwork) -> i64 {
+    pub fn calculate_fee_delta(&self, network: &SimplicityNetwork) -> Result<i64, FeeDeltaOverflow> {
         self.calculate_fee_delta_in(network.policy_asset())
     }
 
     /// Calculates the fee delta in a given asset: what the inputs carry of it less what the
     /// outputs spend of it.
     ///
+    /// The amounts are summed in 128 bits. Each one fits a signed 64-bit integer on the chain, but
+    /// their sum need not: the coins of a high-supply asset can together hold more than
+    /// `i64::MAX` atoms, and still pay outputs that leave an ordinary difference.
+    ///
+    /// # Errors
+    /// Returns [`FeeDeltaOverflow`] if the difference is outside the range of an `i64`.
+    ///
     /// # Panics
     /// Function will panic if the asset isn't unblinded correctly, and if PST input asset and amount is confidential.
-    #[must_use]
-    pub fn calculate_fee_delta_in(&self, fee_asset: AssetId) -> i64 {
-        let mut available_amount = 0;
+    pub fn calculate_fee_delta_in(&self, fee_asset: AssetId) -> Result<i64, FeeDeltaOverflow> {
+        let delta = self.calculate_fee_delta_in_i128(fee_asset);
 
-        for input in &self.inputs {
-            match input.partial_input.secrets {
-                // This is an unblinded confidential input
-                Some(secrets) => {
-                    if secrets.asset == fee_asset {
-                        available_amount += secrets.value;
-                    }
-                }
-                // This is an explicit input
-                None => {
-                    if input.partial_input.asset.unwrap() == fee_asset {
-                        available_amount += input.partial_input.amount.unwrap();
-                    }
-                }
-            }
-        }
+        i64::try_from(delta).map_err(|_| FeeDeltaOverflow {
+            asset: fee_asset,
+            delta,
+        })
+    }
 
-        let consumed_amount = self
+    /// The exact fee delta in a given asset, in 128 bits: what the inputs carry of it less what
+    /// the outputs spend of it.
+    ///
+    /// Unlike [`Self::calculate_fee_delta_in`] this has no range to fall outside of, so it also
+    /// answers for a transaction that is still being funded: outputs that together spend more than
+    /// `i64::MAX` atoms leave a shortfall no `i64` holds until inputs are added to meet them.
+    ///
+    /// # Panics
+    /// Function will panic if the asset isn't unblinded correctly, and if PST input asset and amount is confidential.
+    pub(crate) fn calculate_fee_delta_in_i128(&self, fee_asset: AssetId) -> i128 {
+        let available: i128 = self
+            .inputs
+            .iter()
+            .map(FinalInput::asset_and_amount)
+            .filter(|(asset, _)| *asset == fee_asset)
+            .map(|(_, amount)| i128::from(amount))
+            .sum();
+
+        let consumed: i128 = self
             .outputs
             .iter()
             .filter(|output| output.asset == fee_asset)
-            .fold(0_u64, |acc, output| acc + output.amount);
+            .map(|output| i128::from(output.amount))
+            .sum();
 
-        available_amount.cast_signed() - consumed_amount.cast_signed()
+        available - consumed
     }
 
     /// The assets this transaction moves: those its inputs carry and its outputs pay, leaving
@@ -513,21 +556,20 @@ impl FinalTransaction {
     /// Issued and reissued amounts are credited to the input that declares them, so a newly created
     /// asset is balanced against its declared `issuance_amount`/`inflation_amount`.
     ///
+    /// Each asset is summed in 128 bits, so amounts that together exceed `i64::MAX` atoms neither
+    /// overflow nor wrap round to a false balance.
+    ///
     /// # Panics
     /// Function will panic if the assets aren't unblinded correctly, and if PST input assets and amounts are confidential.
     #[must_use]
     pub fn is_balanced(&self) -> bool {
-        let mut transfers: HashMap<AssetId, i64> = HashMap::new();
+        let mut transfers: HashMap<AssetId, i128> = HashMap::new();
 
         // Collecting all inputs
         for input in &self.inputs {
-            let (asset, amount) = match input.partial_input.secrets {
-                Some(secrets) => (secrets.asset, secrets.value),
-                None => (input.partial_input.asset.unwrap(), input.partial_input.amount.unwrap()),
-            };
+            let (asset, amount) = input.asset_and_amount();
 
-            let transfer_entry = transfers.entry(asset).or_insert(0);
-            *transfer_entry += amount.cast_signed();
+            *transfers.entry(asset).or_insert(0) += i128::from(amount);
 
             // Issuance brings new assets into the transaction, so the declared amounts count as inputs.
             // A reissuance mints no new inflation tokens
@@ -543,8 +585,8 @@ impl FinalTransaction {
                     IssuanceInput::Reissuance { issuance_amount, .. } => (*issuance_amount, 0),
                 };
 
-                *transfers.entry(issuance_details.asset_id).or_insert(0) += issuance_amount.cast_signed();
-                *transfers.entry(issuance_details.inflation_asset_id).or_insert(0) += inflation_amount.cast_signed();
+                *transfers.entry(issuance_details.asset_id).or_insert(0) += i128::from(issuance_amount);
+                *transfers.entry(issuance_details.inflation_asset_id).or_insert(0) += i128::from(inflation_amount);
             }
         }
 
@@ -555,7 +597,7 @@ impl FinalTransaction {
 
             match transfers.get_mut(&output.asset) {
                 Some(value) => {
-                    *value -= output.amount.cast_signed();
+                    *value -= i128::from(output.amount);
                 }
                 None => return false,
             }
@@ -1011,6 +1053,129 @@ mod tests {
         ft.add_output(PartialOutput::new(Script::new(), 4000, policy));
 
         assert!(!ft.is_balanced());
+    }
+
+    /// The largest amount one output holds on the chain: a node keeps an amount in an `i64`.
+    const MAX_OUTPUT_AMOUNT: u64 = i64::MAX.cast_unsigned();
+
+    /// Three coins of a high-supply asset, each as large as one output can be: together they hold
+    /// more atoms than an `i64` or a `u64` does.
+    fn high_supply_inputs(asset: AssetId) -> FinalTransaction {
+        let mut ft = FinalTransaction::new();
+
+        for txid_byte in 1..=3 {
+            ft.add_input(
+                PartialInput::new(explicit_utxo(txid_byte, 0, MAX_OUTPUT_AMOUNT, asset)),
+                RequiredSignature::None,
+            );
+        }
+
+        ft
+    }
+
+    #[test]
+    fn high_supply_inputs_balance_beyond_the_signed_range() {
+        let asset = dummy_asset_id(0xCC);
+        let fee = 1_000;
+
+        let mut ft = high_supply_inputs(asset);
+        ft.add_output(PartialOutput::new(Script::new(), MAX_OUTPUT_AMOUNT, asset));
+        ft.add_output(PartialOutput::new(Script::new(), MAX_OUTPUT_AMOUNT, asset));
+        ft.add_output(PartialOutput::new(Script::new(), MAX_OUTPUT_AMOUNT - fee, asset));
+
+        // What is left for the fee is exact, though each side sums above `i64::MAX`.
+        assert_eq!(ft.calculate_fee_delta_in(asset), Ok(fee.cast_signed()));
+        assert!(!ft.is_balanced());
+
+        ft.add_output(PartialOutput::new(Script::new(), fee, asset));
+
+        assert_eq!(ft.calculate_fee_delta_in(asset), Ok(0));
+        assert!(ft.is_balanced());
+
+        // One atom too many on either side is seen.
+        ft.outputs_mut()[3].amount = fee + 1;
+        assert_eq!(ft.calculate_fee_delta_in(asset), Ok(-1));
+        assert!(!ft.is_balanced());
+
+        ft.outputs_mut()[3].amount = fee - 1;
+        assert_eq!(ft.calculate_fee_delta_in(asset), Ok(1));
+        assert!(!ft.is_balanced());
+    }
+
+    /// Inputs that exceed the outputs by exactly 2^64 atoms: a sum that wraps at 64 bits comes
+    /// back to zero, and would call this balanced.
+    #[test]
+    fn a_difference_of_two_to_the_64_is_not_a_balance() {
+        let asset = dummy_asset_id(0xCC);
+        let half = 1_u64 << 63;
+
+        let mut ft = FinalTransaction::new();
+        for txid_byte in 1..=2 {
+            ft.add_input(
+                PartialInput::new(explicit_utxo(txid_byte, 0, half, asset)),
+                RequiredSignature::None,
+            );
+        }
+        ft.add_output(PartialOutput::new(Script::new(), 0, asset));
+
+        assert!(!ft.is_balanced());
+        assert_eq!(
+            ft.calculate_fee_delta_in(asset),
+            Err(FeeDeltaOverflow {
+                asset,
+                delta: 1_i128 << 64
+            })
+        );
+    }
+
+    #[test]
+    fn a_fee_delta_beyond_one_amount_is_an_error() {
+        let asset = dummy_asset_id(0xCC);
+
+        // Nothing spent: the difference is the whole of the inputs, more than one output holds.
+        let mut ft = high_supply_inputs(asset);
+        let overflow = ft.calculate_fee_delta_in(asset).unwrap_err();
+
+        assert_eq!(overflow.asset, asset);
+        assert_eq!(overflow.delta, 3 * i128::from(MAX_OUTPUT_AMOUNT));
+        assert!(overflow.to_string().contains("outside the signed 64-bit range"));
+
+        // Nor is a shortfall of that size wrapped into a surplus.
+        let mut ft_short = FinalTransaction::new();
+        for _ in 0..3 {
+            ft_short.add_output(PartialOutput::new(Script::new(), MAX_OUTPUT_AMOUNT, asset));
+        }
+        assert_eq!(
+            ft_short.calculate_fee_delta_in(asset).unwrap_err().delta,
+            -3 * i128::from(MAX_OUTPUT_AMOUNT)
+        );
+
+        // The largest difference one output can carry is still returned.
+        ft.add_output(PartialOutput::new(Script::new(), MAX_OUTPUT_AMOUNT, asset));
+        ft.add_output(PartialOutput::new(Script::new(), MAX_OUTPUT_AMOUNT, asset));
+        assert_eq!(ft.calculate_fee_delta_in(asset), Ok(i64::MAX));
+
+        // Another asset's amounts do not count.
+        assert_eq!(ft.calculate_fee_delta_in(dummy_asset_id(0xDD)), Ok(0));
+    }
+
+    #[test]
+    fn confidential_high_supply_inputs_are_summed_the_same_way() {
+        let asset = dummy_asset_id(0xCC);
+
+        let mut ft = FinalTransaction::new();
+        for txid_byte in 1..=3 {
+            ft.add_input(
+                PartialInput::new(confidential_utxo(txid_byte, 0, asset, MAX_OUTPUT_AMOUNT)),
+                RequiredSignature::None,
+            );
+        }
+        for _ in 0..3 {
+            ft.add_output(PartialOutput::new(Script::new(), MAX_OUTPUT_AMOUNT, asset));
+        }
+
+        assert_eq!(ft.calculate_fee_delta_in(asset), Ok(0));
+        assert!(ft.is_balanced());
     }
 
     #[test]

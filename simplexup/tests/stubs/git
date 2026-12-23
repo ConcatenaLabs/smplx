@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Stands in for git in the simplexup tests that build a commit. It records how it was called,
+# and `clone` makes the directory asked for, with a manifest for the `cargo` stand-in to build.
+set -euo pipefail
+
+printf '%s\n' "$*" >> "$FIXTURE_DIR/git"
+
+if [ "${1:-}" != "clone" ]; then
+  echo "git stub: unexpected command: $*" >&2
+  exit 2
+fi
+
+# The directory to clone into is the last argument.
+dir=${*: -1}
+
+mkdir -p "$dir"
+printf '[workspace]\n' > "$dir/Cargo.toml"

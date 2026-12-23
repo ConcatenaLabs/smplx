@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Stands in for cosign in the simplexup tests. It records how it was asked to verify, and accepts
+# `verify-blob-attestation` of a file whose SHA-256 the bundle's statement names: what cosign
+# checks once the bundle's signature and its signer hold. When the test leaves a
+# `reject-signature` file, the signature does not hold and everything is refused.
+#
+# It is a cosign 2, which reads a Sigstore bundle only when given `--new-bundle-format`, unless
+# the test leaves a `cosign-3` file: cosign 3 reads nothing else, and no longer lists the flag.
+set -euo pipefail
+
+if [ "${1:-}" != "verify-blob-attestation" ]; then
+  echo "cosign stub: unexpected command: $*" >&2
+  exit 2
+fi
+shift
+
+if [ "${1:-}" = "--help" ]; then
+  echo "Usage: cosign verify-blob-attestation [flags]"
+  echo "      --bundle=''"
+
+  if [ ! -e "$FIXTURE_DIR/cosign-3" ]; then
+    echo "      --new-bundle-format=false"
+  fi
+
+  exit 0
+fi
+
+printf '%s\n' "$*" >> "$FIXTURE_DIR/cosign"
+
+bundle=""
+artifact=""
+new_bundle_format=false
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    --bundle) bundle=$2; shift ;;
+    --type|--certificate-oidc-issuer|--certificate-identity-regexp) shift ;;
+    --new-bundle-format) new_bundle_format=true ;;
+    -*) echo "cosign stub: unknown flag: $1" >&2; exit 2 ;;
+    *) artifact=$1 ;;
+  esac
+  shift
+done
+
+if ! $new_bundle_format && [ ! -e "$FIXTURE_DIR/cosign-3" ]; then
+  echo "Error: bundle does not contain a certificate or a public key" >&2
+  exit 1
+fi
+
+if [ -e "$FIXTURE_DIR/reject-signature" ]; then
+  echo "Error: failed to verify signature" >&2
+  exit 1
+fi
+
+if command -v sha256sum >/dev/null; then
+  digest=$(sha256sum "$artifact" | cut -d' ' -f1)
+else
+  digest=$(shasum -a 256 "$artifact" | cut -d' ' -f1)
+fi
+
+payload=$(jq -r '.dsseEnvelope.payload' "$bundle")
+
+if ! printf '%s' "$payload" | base64 -d | jq -e --arg digest "$digest" 'any(.subject[]; .digest.sha256 == $digest)' >/dev/null; then
+  echo "Error: none of the attestation's subjects matches the file's digest" >&2
+  exit 1
+fi
+
+echo "Verified OK"
