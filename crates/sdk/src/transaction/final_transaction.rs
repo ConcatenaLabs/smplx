@@ -455,6 +455,24 @@ impl FinalTransaction {
     /// # Panics
     /// Function will panic if the asset isn't unblinded correctly, and if PST input asset and amount is confidential.
     pub fn calculate_fee_delta_in(&self, fee_asset: AssetId) -> Result<i64, FeeDeltaOverflow> {
+        let delta = self.calculate_fee_delta_in_i128(fee_asset);
+
+        i64::try_from(delta).map_err(|_| FeeDeltaOverflow {
+            asset: fee_asset,
+            delta,
+        })
+    }
+
+    /// The exact fee delta in a given asset, in 128 bits: what the inputs carry of it less what
+    /// the outputs spend of it.
+    ///
+    /// Unlike [`Self::calculate_fee_delta_in`] this has no range to fall outside of, so it also
+    /// answers for a transaction that is still being funded: outputs that together spend more than
+    /// `i64::MAX` atoms leave a shortfall no `i64` holds until inputs are added to meet them.
+    ///
+    /// # Panics
+    /// Function will panic if the asset isn't unblinded correctly, and if PST input asset and amount is confidential.
+    pub(crate) fn calculate_fee_delta_in_i128(&self, fee_asset: AssetId) -> i128 {
         let available: i128 = self
             .inputs
             .iter()
@@ -470,12 +488,7 @@ impl FinalTransaction {
             .map(|output| i128::from(output.amount))
             .sum();
 
-        let delta = available - consumed;
-
-        i64::try_from(delta).map_err(|_| FeeDeltaOverflow {
-            asset: fee_asset,
-            delta,
-        })
+        available - consumed
     }
 
     /// The assets this transaction moves: those its inputs carry and its outputs pay, leaving

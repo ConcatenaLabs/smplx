@@ -248,19 +248,21 @@ impl ElementsRpc {
     }
 
     /// The Sequentia network the node runs, read from the node: `SequentiaTestnet` for the
-    /// testnet's genesis, and a `SequentiaRegtest` with the node's genesis and policy asset for a
-    /// chain the node names as a local test chain
+    /// testnet's genesis and policy asset, and a `SequentiaRegtest` with the node's genesis and
+    /// policy asset for a chain the node names as a local test chain
     /// ([`SEQUENTIA_REGTEST_CHAINS`](crate::provider::SEQUENTIA_REGTEST_CHAINS)).
     ///
     /// No configuration key decides this, so a node configured as one thing and running another
-    /// is never taken for what its configuration says. Nor is a chain guessed: a mainnet node, or
-    /// one on any chain not recognised, is refused rather than taken for a local test chain
+    /// is never taken for what its configuration says. Nor is a chain guessed: a mainnet node, one
+    /// on any chain not recognised, or one whose chain name, genesis and policy asset contradict
+    /// each other is refused rather than taken for the testnet or a local test chain
     /// ([`SimplicityNetwork::from_sequentia_chain`]).
     ///
     /// # Errors
     /// Returns `RpcError::NotSequentia` for a node that is not a Sequentia node,
-    /// `RpcError::UnrecognisedChain` for a Sequentia node on mainnet or on a chain that is neither
-    /// the testnet nor a local test chain, and another `RpcError` if a call fails.
+    /// `RpcError::UnrecognisedChain` for a Sequentia node on mainnet, on a chain that is neither
+    /// the testnet nor a local test chain, or with the testnet's genesis and another policy asset,
+    /// and another `RpcError` if a call fails.
     pub fn sequentia_network(&self) -> Result<SimplicityNetwork, RpcError> {
         if !self.is_sequentia()? {
             return Err(RpcError::NotSequentia(self.url.clone()));
@@ -539,6 +541,59 @@ mod tests {
 
         assert!(message.contains(&rpc.url), "{message}");
         assert!(message.contains("Sequentia mainnet"), "{message}");
+    }
+
+    /// A node that names itself mainnet is refused as mainnet, though it reports the testnet's
+    /// genesis block and policy asset.
+    #[test]
+    fn a_mainnet_node_with_the_testnets_genesis_is_refused() {
+        let testnet = SimplicityNetwork::SequentiaTestnet;
+        let rpc = connect(Node {
+            fee_market: true,
+            chain: "sequentia",
+            genesis: testnet.genesis_block_hash().to_string(),
+            policy_asset: testnet.policy_asset().to_string(),
+        });
+
+        assert_eq!(
+            refusal(&rpc),
+            UnrecognisedChain::Mainnet {
+                genesis_hash: testnet.genesis_block_hash(),
+            }
+        );
+    }
+
+    /// The testnet's genesis block with a policy asset that is not the testnet's, or with none:
+    /// the node contradicts itself, and is not taken for the testnet.
+    #[test]
+    fn a_node_with_the_testnets_genesis_and_another_policy_asset_is_refused() {
+        let testnet = SimplicityNetwork::SequentiaTestnet;
+
+        for chain in ["test", "elementsregtest"] {
+            for policy_asset in [LOCAL_POLICY_ASSET, MAINNET_PLACEHOLDER_POLICY_ASSET, NULL_ASSET] {
+                let rpc = connect(Node {
+                    fee_market: true,
+                    chain,
+                    genesis: testnet.genesis_block_hash().to_string(),
+                    policy_asset: policy_asset.to_string(),
+                });
+
+                assert_eq!(
+                    refusal(&rpc),
+                    UnrecognisedChain::TestnetPolicyAssetMismatch {
+                        chain: chain.to_string(),
+                        policy_asset: AssetId::from_str(policy_asset).unwrap(),
+                    },
+                    "{chain} {policy_asset}"
+                );
+            }
+        }
+
+        let rpc = connect(Node::sequentia("test", &testnet.genesis_block_hash().to_string()));
+        let message = rpc.sequentia_network().unwrap_err().to_string();
+
+        assert!(message.contains(&rpc.url), "{message}");
+        assert!(message.contains("not the testnet's"), "{message}");
     }
 
     /// The Bitcoin parent of a local chain is the same binary, and answers `getfeeexchangerates`

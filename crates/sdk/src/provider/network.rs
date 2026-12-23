@@ -82,7 +82,8 @@ pub const SEQUENTIA_REGTEST_CHAINS: [&str; 3] = ["regtest", "sequentia-regtest",
 ///
 /// A [`SimplicityNetwork`] decides the address prefixes, the key derivation paths and the
 /// signature hashes a signer uses, so a chain is never guessed: only the testnet, known by its
-/// genesis block, and a chain whose name is one of [`SEQUENTIA_REGTEST_CHAINS`] are recognised.
+/// genesis block and its policy asset together, and a chain whose name is one of
+/// [`SEQUENTIA_REGTEST_CHAINS`] are recognised.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum UnrecognisedChain {
     /// The node runs Sequentia mainnet, which this build does not define.
@@ -94,6 +95,18 @@ pub enum UnrecognisedChain {
     Mainnet {
         /// The genesis block hash the node reports.
         genesis_hash: elements::BlockHash,
+    },
+
+    /// The node reports the testnet's genesis block with a policy asset that is not the testnet's.
+    #[error(
+        "the node runs chain `{chain}` with the Sequentia testnet's genesis block but policy asset \
+         {policy_asset}, which is not the testnet's: a node that contradicts itself is not taken for the testnet"
+    )]
+    TestnetPolicyAssetMismatch {
+        /// The chain name the node reports.
+        chain: String,
+        /// The policy asset the node reports.
+        policy_asset: elements::AssetId,
     },
 
     /// The node runs a chain named as a local test chain, but in Bitcoin mode.
@@ -165,24 +178,44 @@ impl SimplicityNetwork {
     /// chain's name (the `chain` field of `getblockchaininfo`), its genesis block hash and its
     /// policy asset.
     ///
-    /// The testnet is known by its genesis block, whatever the chain is called. A local test
-    /// chain is known by its name, one of [`SEQUENTIA_REGTEST_CHAINS`], and takes its genesis and
-    /// policy asset from the node; it must have a policy asset, since a chain without one is in
-    /// Bitcoin mode and its transactions are Bitcoin's. Every other chain is refused, mainnet
-    /// included: this build defines no mainnet, because the node's mainnet genesis and policy
-    /// asset are placeholders until the network launches. In particular an unknown chain is
-    /// never taken for a local test chain, which would give it `ert` addresses and test-network
-    /// keys.
+    /// The three must agree. The testnet is known by its genesis block, under any chain name but
+    /// mainnet's, and only with the testnet's own policy asset: a node that reports the testnet's
+    /// genesis with another policy asset, or with none, contradicts itself and is refused. A
+    /// local test chain is known by its name, one of [`SEQUENTIA_REGTEST_CHAINS`], and takes its
+    /// genesis and policy asset from the node; it must have a policy asset, since a chain without
+    /// one is in Bitcoin mode and its transactions are Bitcoin's. Every other chain is refused,
+    /// mainnet included: this build defines no mainnet, because the node's mainnet genesis and
+    /// policy asset are placeholders until the network launches. A chain named as mainnet is
+    /// refused whatever else it reports, the testnet's genesis included. In particular an unknown
+    /// chain is never taken for a local test chain, which would give it `ert` addresses and
+    /// test-network keys.
     ///
     /// # Errors
-    /// Returns [`UnrecognisedChain`] for Sequentia mainnet, for a chain in Bitcoin mode, and for
-    /// any chain that is neither the testnet nor a local test chain by name.
+    /// Returns [`UnrecognisedChain`] for Sequentia mainnet, for a chain with the testnet's genesis
+    /// and another policy asset, for a chain in Bitcoin mode, and for any chain that is neither
+    /// the testnet nor a local test chain by name.
     pub fn from_sequentia_chain(
         chain: &str,
         genesis_hash: elements::BlockHash,
         policy_asset: elements::AssetId,
     ) -> Result<Self, UnrecognisedChain> {
+        // The name comes first: no genesis block and no policy asset make a chain that calls
+        // itself mainnet anything else.
+        if chain == SEQUENTIA_MAINNET_CHAIN {
+            return Err(UnrecognisedChain::Mainnet { genesis_hash });
+        }
+
         if genesis_hash == Self::SequentiaTestnet.genesis_block_hash() {
+            // `SequentiaTestnet` carries the testnet's policy asset, so a node is given that
+            // name only when it reports the same one. The null asset of Bitcoin mode fails here
+            // as any other does.
+            if policy_asset != Self::SequentiaTestnet.policy_asset() {
+                return Err(UnrecognisedChain::TestnetPolicyAssetMismatch {
+                    chain: chain.to_string(),
+                    policy_asset,
+                });
+            }
+
             return Ok(Self::SequentiaTestnet);
         }
 
@@ -199,10 +232,6 @@ impl SimplicityNetwork {
                 policy_asset,
                 genesis_hash,
             });
-        }
-
-        if chain == SEQUENTIA_MAINNET_CHAIN {
-            return Err(UnrecognisedChain::Mainnet { genesis_hash });
         }
 
         Err(UnrecognisedChain::Unknown {
@@ -484,7 +513,8 @@ mod tests {
     fn the_testnet_is_known_by_its_genesis() {
         let testnet = SimplicityNetwork::SequentiaTestnet;
 
-        // `test` is the name a testnet node reports; the genesis decides under any name.
+        // `test` is the name a testnet node reports; the genesis decides under any name but
+        // mainnet's.
         for chain in ["test", "elementsregtest", "anything"] {
             assert_eq!(
                 SimplicityNetwork::from_sequentia_chain(chain, testnet.genesis_block_hash(), testnet.policy_asset()),
@@ -503,14 +533,89 @@ mod tests {
         );
     }
 
+    fn null_asset() -> elements::AssetId {
+        elements::AssetId::from_slice(&[0; 32]).unwrap()
+    }
+
+    /// The testnet's genesis block named the testnet whatever policy asset came with it, so a
+    /// node reporting another asset, or none, was signed for as the testnet.
+    #[test]
+    fn the_testnets_genesis_with_another_policy_asset_is_refused() {
+        let testnet = SimplicityNetwork::SequentiaTestnet;
+        let liquid_policy_asset = SimplicityNetwork::Liquid.policy_asset();
+
+        // Under the testnet's own name, a local test chain's, and one that is neither.
+        for chain in [
+            "test",
+            "regtest",
+            "sequentia-regtest",
+            "elementsregtest",
+            "anything",
+            "",
+        ] {
+            for policy_asset in [null_asset(), local_policy_asset(), liquid_policy_asset] {
+                let refused =
+                    SimplicityNetwork::from_sequentia_chain(chain, testnet.genesis_block_hash(), policy_asset)
+                        .unwrap_err();
+
+                assert_eq!(
+                    refused,
+                    UnrecognisedChain::TestnetPolicyAssetMismatch {
+                        chain: chain.to_string(),
+                        policy_asset,
+                    },
+                    "{chain:?} {policy_asset}"
+                );
+                assert!(refused.to_string().contains("not the testnet's"), "{refused}");
+                assert!(refused.to_string().contains(&policy_asset.to_string()), "{refused}");
+            }
+        }
+    }
+
+    /// A chain that calls itself mainnet is mainnet, though its genesis block is the testnet's:
+    /// with the testnet's policy asset, with another, and with none.
+    #[test]
+    fn the_testnets_genesis_under_mainnets_name_is_refused() {
+        let testnet = SimplicityNetwork::SequentiaTestnet;
+        let genesis_hash = testnet.genesis_block_hash();
+
+        for policy_asset in [testnet.policy_asset(), local_policy_asset(), null_asset()] {
+            assert_eq!(
+                SimplicityNetwork::from_sequentia_chain("sequentia", genesis_hash, policy_asset),
+                Err(UnrecognisedChain::Mainnet { genesis_hash }),
+                "{policy_asset}"
+            );
+        }
+    }
+
+    /// The testnet's policy asset does not make a chain the testnet: the genesis does, and a
+    /// local test chain may be given any policy asset.
+    #[test]
+    fn the_testnets_policy_asset_alone_names_no_testnet() {
+        let testnet = SimplicityNetwork::SequentiaTestnet;
+
+        assert_eq!(
+            SimplicityNetwork::from_sequentia_chain("test", local_genesis(), testnet.policy_asset()),
+            Err(UnrecognisedChain::Unknown {
+                chain: "test".to_string(),
+                genesis_hash: local_genesis(),
+            })
+        );
+        assert_eq!(
+            SimplicityNetwork::from_sequentia_chain("regtest", local_genesis(), testnet.policy_asset()),
+            Ok(SimplicityNetwork::SequentiaRegtest {
+                policy_asset: testnet.policy_asset(),
+                genesis_hash: local_genesis(),
+            })
+        );
+    }
+
     /// The node's `-chain=regtest` is a Bitcoin chain, the parent a local Sequentia chain anchors
     /// to: it answers the calls a Sequentia node does, with the null asset for a policy asset.
     #[test]
     fn a_chain_in_bitcoin_mode_is_refused_under_a_test_chain_name() {
-        let null_asset = elements::AssetId::from_slice(&[0; 32]).unwrap();
-
         for chain in SEQUENTIA_REGTEST_CHAINS {
-            let refused = SimplicityNetwork::from_sequentia_chain(chain, local_genesis(), null_asset).unwrap_err();
+            let refused = SimplicityNetwork::from_sequentia_chain(chain, local_genesis(), null_asset()).unwrap_err();
 
             assert_eq!(
                 refused,
@@ -528,14 +633,17 @@ mod tests {
     fn mainnet_is_refused_and_never_taken_for_a_test_chain() {
         let genesis = elements::BlockHash::from_str(MAINNET_PLACEHOLDER_GENESIS).unwrap();
 
-        // Whatever genesis the launch gives it, the chain's name is enough to refuse it.
+        // Whatever genesis and policy asset the launch gives it, the chain's name is enough to
+        // refuse it.
         for genesis_hash in [genesis, local_genesis()] {
-            let refused =
-                SimplicityNetwork::from_sequentia_chain("sequentia", genesis_hash, local_policy_asset()).unwrap_err();
+            for policy_asset in [local_policy_asset(), null_asset()] {
+                let refused =
+                    SimplicityNetwork::from_sequentia_chain("sequentia", genesis_hash, policy_asset).unwrap_err();
 
-            assert_eq!(refused, UnrecognisedChain::Mainnet { genesis_hash });
-            assert!(refused.to_string().contains("Sequentia mainnet"));
-            assert!(refused.to_string().contains("not treated as a test chain"));
+                assert_eq!(refused, UnrecognisedChain::Mainnet { genesis_hash });
+                assert!(refused.to_string().contains("Sequentia mainnet"));
+                assert!(refused.to_string().contains("not treated as a test chain"));
+            }
         }
     }
 

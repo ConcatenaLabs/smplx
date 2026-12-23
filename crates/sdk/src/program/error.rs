@@ -45,7 +45,8 @@ pub enum ProgramError {
         actual_hash: String,
     },
 
-    /// Error thrown when an underlying Elements transaction fails to extract from the PSET wrapper.
+    /// Error thrown when a PSET is inconsistent (its input or output count is not the number it
+    /// holds) or an underlying Elements transaction fails to extract from it.
     #[error("Failed to extract tx from pst: {0}")]
     TxExtraction(#[from] simplicityhl::elements::pset::Error),
 

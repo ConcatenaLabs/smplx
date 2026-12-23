@@ -2,7 +2,13 @@
 # Stands in for curl in the simplexup tests: the real curl, with the options it was given, sent
 # to the local fixture server in place of the HTTPS host it was asked for. What happens on an
 # HTTP error is therefore curl's own doing, under the options the script under test chose.
+#
+# The options that confine curl to HTTPS are dropped on the way, since the fixture server speaks
+# plain HTTP. So that a test can still tell they were given, every invocation is recorded first,
+# with its arguments as they came, one invocation to a line of `curl`.
 set -euo pipefail
+
+printf '%s\n' "$*" >> "$FIXTURE_DIR/curl"
 
 args=()
 skip=false

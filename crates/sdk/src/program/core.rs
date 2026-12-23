@@ -155,6 +155,11 @@ impl ProgramTrait for Program {
         let genesis_hash = network.genesis_block_hash();
         let cmr = self.load()?.commit().cmr();
 
+        // A PSET counts its inputs in its global map and holds them in a list, and the two can
+        // be set apart in memory. Everything below indexes by the count, so a PSET whose count
+        // and list disagree is refused before anything is indexed.
+        pst.sanity_check()?;
+
         if input_index >= pst.n_inputs() {
             return Err(ProgramError::UtxoIndexOutOfBounds {
                 input_index,
@@ -776,6 +781,71 @@ mod tests {
         });
 
         assert!(program.get_env(&pst, 0, &network).is_ok());
+    }
+
+    /// A PSET's global map counts its inputs, and its list holds them. With a count above the
+    /// list's length, an index the count allowed ran past the spent outputs and panicked.
+    #[test]
+    fn a_pset_whose_input_count_is_not_its_inputs_is_refused() {
+        use simplicityhl::elements::pset::Error as PsetError;
+
+        let program = dummy_program();
+        let network = dummy_network();
+        let script = program.get_script_pubkey(&network);
+
+        let one_input = make_pst_with_script(script.clone());
+        let mut two_inputs = make_pst_with_script(script.clone());
+        two_inputs.add_input(Input::default());
+
+        assert!(program.get_env(&one_input, 0, &network).is_ok());
+
+        // One input, counted as two: index 1 is within the count and past the list.
+        let mut overcounted = one_input.clone();
+        overcounted.global = two_inputs.global;
+        assert_eq!((overcounted.n_inputs(), overcounted.inputs().len()), (2, 1));
+
+        for input_index in 0..3 {
+            assert!(
+                matches!(
+                    program.get_env(&overcounted, input_index, &network),
+                    Err(ProgramError::TxExtraction(PsetError::InputCountMismatch))
+                ),
+                "input {input_index}"
+            );
+        }
+
+        // Two inputs, counted as one, and counted as none.
+        for global in [one_input.global.clone(), PartiallySignedTransaction::new_v2().global] {
+            let mut undercounted = make_pst_with_script(script.clone());
+            undercounted.add_input(Input {
+                witness_utxo: Some(TxOut::default()),
+                ..Default::default()
+            });
+            undercounted.global = global;
+            assert!(undercounted.n_inputs() < undercounted.inputs().len());
+
+            for input_index in 0..3 {
+                assert!(
+                    matches!(
+                        program.get_env(&undercounted, input_index, &network),
+                        Err(ProgramError::TxExtraction(PsetError::InputCountMismatch))
+                    ),
+                    "input {input_index}"
+                );
+            }
+        }
+
+        // The same holds of the outputs, which the transaction is extracted from.
+        let mut outputs_overcounted = one_input.clone();
+        let mut with_output = PartiallySignedTransaction::new_v2();
+        with_output.add_input(Input::default());
+        with_output.add_output(simplicityhl::elements::pset::Output::default());
+        outputs_overcounted.global = with_output.global;
+
+        assert!(matches!(
+            program.get_env(&outputs_overcounted, 0, &network),
+            Err(ProgramError::TxExtraction(PsetError::OutputCountMismatch))
+        ));
     }
 
     /// R3 finding 3: the Simplicity library reads any last witness item that starts with `0x50`

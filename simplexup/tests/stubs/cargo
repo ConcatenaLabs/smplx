@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# Stands in for cargo in the simplexup tests that build a commit. It records how it was called,
+# and `build --release` leaves a `simplex` in the target directory asked for, one that says what
+# it is. When the test leaves a `cargo-fails` file the build fails, and leaves nothing.
+set -euo pipefail
+
+printf '%s\n' "$*" >> "$FIXTURE_DIR/cargo"
+
+if [ "${1:-}" != "build" ]; then
+  echo "cargo stub: unexpected command: $*" >&2
+  exit 2
+fi
+shift
+
+manifest=""
+target=""
+
+while [ $# -gt 0 ]; do
+  case $1 in
+    --release) ;;
+    --manifest-path) manifest=$2; shift ;;
+    --target-dir) target=$2; shift ;;
+    *) echo "cargo stub: unknown argument: $1" >&2; exit 2 ;;
+  esac
+  shift
+done
+
+if [ ! -f "$manifest" ]; then
+  echo "error: manifest path \`$manifest\` does not exist" >&2
+  exit 101
+fi
+
+if [ -e "$FIXTURE_DIR/cargo-fails" ]; then
+  echo "error: could not compile \`simplex\`" >&2
+  exit 101
+fi
+
+mkdir -p "$target/release"
+printf '#!/bin/sh\necho "simplex built from a commit"\n' > "$target/release/simplex"
+chmod +x "$target/release/simplex"

@@ -48,7 +48,7 @@ use crate::transaction::{
     ChangeOutput, FinalTransaction, PartialOutput, RequiredSignature, SigMessage, TapscriptInput, TapscriptWitness,
 };
 #[cfg(feature = "provider")]
-use crate::transaction::{PartialInput, TxReceipt, UTXO};
+use crate::transaction::{FeeDeltaOverflow, PartialInput, TxReceipt, UTXO};
 
 use super::error::SignerError;
 
@@ -609,10 +609,28 @@ impl Signer {
             }
         };
 
-        for utxo in signer_utxos {
-            let policy_amount_delta = fee_tx.calculate_fee_delta_in(fee_asset.asset)?;
+        // What the transaction holds of the fee asset beyond its outputs, once that covers the
+        // fee asked so far. The difference is taken in 128 bits, because it is a shortfall while
+        // the transaction is being funded, and outputs that together spend more than `i64::MAX`
+        // atoms leave one no `i64` holds, which the wallet's coins may still meet. Only a
+        // surplus must fit one amount: the change and fee outputs carry it.
+        let surplus_covering = |fee_tx: &FinalTransaction, curr_fee: u64| -> Result<Option<i64>, SignerError> {
+            let delta = fee_tx.calculate_fee_delta_in_i128(fee_asset.asset);
 
-            if i128::from(policy_amount_delta) >= i128::from(curr_fee)
+            if delta < i128::from(curr_fee) {
+                return Ok(None);
+            }
+
+            let surplus = i64::try_from(delta).map_err(|_| FeeDeltaOverflow {
+                asset: fee_asset.asset,
+                delta,
+            })?;
+
+            Ok(Some(surplus))
+        };
+
+        for utxo in signer_utxos {
+            if let Some(policy_amount_delta) = surplus_covering(&fee_tx, curr_fee)?
                 && let Some(result) = try_estimate(&fee_tx, policy_amount_delta, &mut curr_fee)?
             {
                 return Ok(result);
@@ -624,9 +642,7 @@ impl Signer {
         }
 
         // need to try one more time after the loop
-        let policy_amount_delta = fee_tx.calculate_fee_delta_in(fee_asset.asset)?;
-
-        if i128::from(policy_amount_delta) >= i128::from(curr_fee)
+        if let Some(policy_amount_delta) = surplus_covering(&fee_tx, curr_fee)?
             && let Some(result) = try_estimate(&fee_tx, policy_amount_delta, &mut curr_fee)?
         {
             return Ok(result);
@@ -1374,7 +1390,7 @@ impl Signer {
 
 #[cfg(test)]
 mod tests {
-    use crate::provider::EsploraProvider;
+    use crate::provider::{EsploraProvider, ProviderError};
     use crate::utils::random_mnemonic;
 
     use super::*;
@@ -1897,6 +1913,154 @@ mod tests {
         assert_eq!(estimate.fee, input - 50_000);
         assert_eq!(fee, input - 50_000);
         assert_eq!(tx.output.len(), 2);
+    }
+
+    /// A provider that holds a wallet's coins and nothing else: what [`Signer::finalize`] asks
+    /// of one. It is never asked to broadcast.
+    struct WalletCoins {
+        network: SimplicityNetwork,
+        coins: Vec<UTXO>,
+    }
+
+    impl ProviderTrait for WalletCoins {
+        fn get_network(&self) -> &SimplicityNetwork {
+            &self.network
+        }
+
+        fn broadcast_transaction(&self, _tx: &Transaction) -> Result<TxReceipt<'_>, ProviderError> {
+            unimplemented!("nothing is broadcast")
+        }
+
+        fn wait(&self, _txid: &Txid) -> Result<(), ProviderError> {
+            unimplemented!("nothing is awaited")
+        }
+
+        fn fetch_tip_height(&self) -> Result<u32, ProviderError> {
+            unimplemented!("the tip is not read")
+        }
+
+        fn fetch_tip_block_hash(&self) -> Result<String, ProviderError> {
+            unimplemented!("the tip is not read")
+        }
+
+        fn fetch_tip_timestamp(&self) -> Result<u64, ProviderError> {
+            unimplemented!("the tip is not read")
+        }
+
+        fn fetch_block_hash_at_height(&self, _block_height: u32) -> Result<String, ProviderError> {
+            unimplemented!("no block is read")
+        }
+
+        fn fetch_block_txids(&self, _block_hash: &str) -> Result<Vec<Txid>, ProviderError> {
+            unimplemented!("no block is read")
+        }
+
+        fn fetch_transaction(&self, _txid: &Txid) -> Result<Transaction, ProviderError> {
+            unimplemented!("no transaction is read")
+        }
+
+        fn fetch_address_utxos(&self, _address: &Address) -> Result<Vec<UTXO>, ProviderError> {
+            Ok(self.coins.clone())
+        }
+
+        fn fetch_scripthash_utxos(&self, _script: &Script) -> Result<Vec<UTXO>, ProviderError> {
+            unimplemented!("no script's coins are read")
+        }
+
+        // No estimate, so the fee rate is the default one.
+        fn fetch_fee_estimates(&self) -> Result<HashMap<String, f64>, ProviderError> {
+            Ok(HashMap::new())
+        }
+    }
+
+    /// A signer whose wallet holds explicit coins of `asset` with the given values, valued at par.
+    fn signer_holding(asset: AssetId, values: &[u64]) -> Signer {
+        let network = SimplicityNetwork::SequentiaTestnet;
+        let coins = values
+            .iter()
+            .enumerate()
+            .map(|(n, value)| UTXO {
+                outpoint: OutPoint::new(Txid::from_slice(&[0x02; 32]).unwrap(), u32::try_from(n).unwrap()),
+                txout: TxOut::new_fee(*value, asset),
+                secrets: None,
+            })
+            .collect();
+
+        Signer::new(random_mnemonic().as_str(), Box::new(WalletCoins { network, coins }))
+            .with_fee_exchange_rate(asset, FEE_EXCHANGE_RATE_SCALE)
+    }
+
+    /// The largest amount one output holds on the chain: a node keeps an amount in an `i64`.
+    const MAX_OUTPUT_AMOUNT: u64 = i64::MAX.cast_unsigned();
+
+    /// Before any wallet coin is added, the outputs of such a transaction are short by more
+    /// atoms than an `i64` holds. Funding stopped there with `FeeDeltaOverflow`, though the
+    /// wallet's coins cover the outputs and leave an ordinary remainder for the fee.
+    #[test]
+    fn a_shortfall_beyond_one_amount_is_funded_from_the_wallet() {
+        let gold = AssetId::from_slice(&[0x07; 32]).unwrap();
+        let spare = 100_000;
+        let signer = signer_holding(gold, &[spare, MAX_OUTPUT_AMOUNT, MAX_OUTPUT_AMOUNT]);
+        let to = signer.get_address().script_pubkey();
+
+        let mut ft = FinalTransaction::new();
+        ft.add_output(PartialOutput::new(to.clone(), MAX_OUTPUT_AMOUNT, gold));
+        ft.add_output(PartialOutput::new(to.clone(), MAX_OUTPUT_AMOUNT, gold));
+
+        // The checked difference has no `i64` to give, and says so; the exact one is taken.
+        assert_eq!(
+            ft.calculate_fee_delta_in(gold).unwrap_err().delta,
+            -2 * i128::from(MAX_OUTPUT_AMOUNT)
+        );
+        assert!(ft.calculate_fee_delta_in_i128(gold) < i128::from(i64::MIN));
+
+        let (tx, fee) = signer.finalize(&ft).unwrap();
+
+        // Every coin of the wallet was needed: the two large ones meet the outputs, and the
+        // small one pays the fee and leaves change.
+        assert_eq!(tx.input.len(), 3);
+        assert!(fee > 0 && fee < spare);
+
+        let amounts: Vec<u64> = tx
+            .output
+            .iter()
+            .map(|output| output.value.explicit().unwrap())
+            .collect();
+
+        assert_eq!(amounts, vec![MAX_OUTPUT_AMOUNT, MAX_OUTPUT_AMOUNT, spare - fee, fee]);
+        assert!(tx.output[3].is_fee());
+        assert!(tx.output.iter().all(|output| output.asset.explicit() == Some(gold)));
+
+        // With one large coin the wallet is short: funding ends as any short wallet's does.
+        let short = signer_holding(gold, &[spare, MAX_OUTPUT_AMOUNT]);
+
+        assert!(matches!(short.finalize(&ft), Err(SignerError::NotEnoughFunds(_))));
+
+        // A surplus beyond one amount is still an error: no change output could carry it.
+        let rich = signer_holding(gold, &[MAX_OUTPUT_AMOUNT, MAX_OUTPUT_AMOUNT, MAX_OUTPUT_AMOUNT]);
+        let mut small = FinalTransaction::new();
+        small.add_input(
+            PartialInput::new(UTXO {
+                outpoint: OutPoint::new(Txid::from_slice(&[0x01; 32]).unwrap(), 0),
+                txout: TxOut::new_fee(MAX_OUTPUT_AMOUNT, gold),
+                secrets: None,
+            }),
+            RequiredSignature::NativeEcdsa,
+        );
+        small.add_input(
+            PartialInput::new(UTXO {
+                outpoint: OutPoint::new(Txid::from_slice(&[0x01; 32]).unwrap(), 1),
+                txout: TxOut::new_fee(MAX_OUTPUT_AMOUNT, gold),
+                secrets: None,
+            }),
+            RequiredSignature::NativeEcdsa,
+        );
+        small.add_output(PartialOutput::new(to, 1, gold));
+
+        assert!(matches!(
+            rich.finalize(&small),
+            Err(SignerError::FeeDeltaOverflow(overflow)) if overflow.delta == 2 * i128::from(MAX_OUTPUT_AMOUNT) - 1
+        ));
     }
 
     #[test]
