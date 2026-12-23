@@ -232,29 +232,48 @@ impl ElementsRpc {
         Ok(label.and_then(|label| rates.get(&label).and_then(Value::as_u64)))
     }
 
-    /// The Sequentia network the node runs, read from the node: `SequentiaTestnet` for the
-    /// testnet's genesis, else a `SequentiaRegtest` with the node's genesis and policy asset.
-    ///
-    /// No configuration key decides this, so a node configured as one thing and running another
-    /// is never taken for what its configuration says.
+    /// The name of the chain the node runs (`-chain`), as `getblockchaininfo` reports it.
     ///
     /// # Errors
-    /// Returns `RpcError::NotSequentia` for a node that is not a Sequentia node, and another
-    /// `RpcError` if a call fails.
+    /// Returns an `RpcError` if the call fails or its answer has no chain name.
+    pub fn chain_name(&self) -> Result<String, RpcError> {
+        const METHOD: &str = "getblockchaininfo";
+
+        let info: Value = self.inner.call(METHOD, &[])?;
+
+        info["chain"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| RpcError::ElementsRpcUnexpectedReturn(METHOD.into()))
+    }
+
+    /// The Sequentia network the node runs, read from the node: `SequentiaTestnet` for the
+    /// testnet's genesis, and a `SequentiaRegtest` with the node's genesis and policy asset for a
+    /// chain the node names as a local test chain
+    /// ([`SEQUENTIA_REGTEST_CHAINS`](crate::provider::SEQUENTIA_REGTEST_CHAINS)).
+    ///
+    /// No configuration key decides this, so a node configured as one thing and running another
+    /// is never taken for what its configuration says. Nor is a chain guessed: a mainnet node, or
+    /// one on any chain not recognised, is refused rather than taken for a local test chain
+    /// ([`SimplicityNetwork::from_sequentia_chain`]).
+    ///
+    /// # Errors
+    /// Returns `RpcError::NotSequentia` for a node that is not a Sequentia node,
+    /// `RpcError::UnrecognisedChain` for a Sequentia node on mainnet or on a chain that is neither
+    /// the testnet nor a local test chain, and another `RpcError` if a call fails.
     pub fn sequentia_network(&self) -> Result<SimplicityNetwork, RpcError> {
         if !self.is_sequentia()? {
             return Err(RpcError::NotSequentia(self.url.clone()));
         }
 
+        let chain = self.chain_name()?;
         let (genesis_hash, policy_asset) = self.chain_identity()?;
 
-        if genesis_hash == SimplicityNetwork::SequentiaTestnet.genesis_block_hash() {
-            return Ok(SimplicityNetwork::SequentiaTestnet);
-        }
-
-        Ok(SimplicityNetwork::SequentiaRegtest {
-            policy_asset,
-            genesis_hash,
+        SimplicityNetwork::from_sequentia_chain(&chain, genesis_hash, policy_asset).map_err(|reason| {
+            RpcError::UnrecognisedChain {
+                url: self.url.clone(),
+                reason: Box::new(reason),
+            }
         })
     }
 
@@ -338,5 +357,253 @@ impl ElementsRpc {
             .call::<serde_json::Value>(METHOD, &[])?
             .as_u64()
             .ok_or_else(|| RpcError::ElementsRpcUnexpectedReturn(METHOD.into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::provider::UnrecognisedChain;
+
+    const LOCAL_GENESIS: &str = "4242424242424242424242424242424242424242424242424242424242424242";
+    const LOCAL_POLICY_ASSET: &str = "2424242424242424242424242424242424242424242424242424242424242424";
+    /// What a `-chain=sequentia` node reports before the launch: the placeholder genesis block
+    /// and policy asset of the node's chain parameters.
+    const MAINNET_PLACEHOLDER_GENESIS: &str = "35770fd00f7a4ce6cc550b3682ca9cd5b07e2cff4f0478ac0ecaf29de5638660";
+    const MAINNET_PLACEHOLDER_POLICY_ASSET: &str = "c7ddaaa60acedd32ab8d5c2991ee56748d7a7f145f573d27668ec38deb20868e";
+    /// What a `-chain=regtest` node reports: Bitcoin's regtest genesis block, and no policy asset.
+    const BITCOIN_REGTEST_GENESIS: &str = "0f9188f13cb7b2c71f2a335e3a4fc328bf5beb436012afca590b1a11466e2206";
+    const NULL_ASSET: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    /// What a node answers about itself.
+    #[derive(Clone)]
+    struct Node {
+        /// Whether it answers `getfeeexchangerates`, as only a Sequentia node does.
+        fee_market: bool,
+        chain: &'static str,
+        genesis: String,
+        policy_asset: String,
+    }
+
+    impl Node {
+        fn sequentia(chain: &'static str, genesis: &str) -> Self {
+            Self {
+                fee_market: true,
+                chain,
+                genesis: genesis.to_string(),
+                policy_asset: LOCAL_POLICY_ASSET.to_string(),
+            }
+        }
+
+        /// The node's answer to one call: its result, or a JSON-RPC error code.
+        fn answer(&self, method: &str) -> Result<Value, i32> {
+            match method {
+                "ping" => Ok(Value::Null),
+                "getfeeexchangerates" if self.fee_market => Ok(json!({})),
+                "getblockchaininfo" => Ok(json!({ "chain": self.chain, "blocks": 0 })),
+                "getblockhash" => Ok(json!(self.genesis)),
+                "getsidechaininfo" => Ok(json!({ "pegged_asset": self.policy_asset })),
+                _ => Err(RPC_METHOD_NOT_FOUND),
+            }
+        }
+    }
+
+    /// Answers one JSON-RPC request on `stream` with what `answer` gives for its method: a
+    /// result, or an error code, sent with the HTTP status a node gives an unknown method.
+    fn respond(stream: TcpStream, answer: impl Fn(&str) -> Result<Value, i32>) -> std::io::Result<()> {
+        let mut reader = BufReader::new(stream);
+        let mut content_length = 0;
+
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line)?;
+
+            if line.trim().is_empty() {
+                break;
+            }
+
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
+        }
+
+        let mut body = vec![0; content_length];
+        reader.read_exact(&mut body)?;
+
+        let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let (status, result, error) = match answer(request["method"].as_str().unwrap_or_default()) {
+            Ok(result) => ("200 OK", result, Value::Null),
+            Err(code) => (
+                "404 Not Found",
+                Value::Null,
+                json!({ "code": code, "message": "Method not found" }),
+            ),
+        };
+        let reply = json!({ "result": result, "error": error, "id": request["id"] }).to_string();
+
+        write!(
+            reader.get_mut(),
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+            reply.len()
+        )
+    }
+
+    /// Serves JSON-RPC on a local port until the test process ends, answering each call's method
+    /// with `answer`, and connects to it.
+    fn serve(answer: impl Fn(&str) -> Result<Value, i32> + Send + 'static) -> ElementsRpc {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let _ = respond(stream, &answer);
+            }
+        });
+
+        ElementsRpc::new(url, Auth::UserPass("user".to_string(), "password".to_string())).unwrap()
+    }
+
+    /// Serves `node`, and connects to it.
+    fn connect(node: Node) -> ElementsRpc {
+        serve(move |method| node.answer(method))
+    }
+
+    #[test]
+    fn a_local_test_chain_is_read_from_the_node() {
+        for chain in ["regtest", "sequentia-regtest", "elementsregtest"] {
+            let rpc = connect(Node::sequentia(chain, LOCAL_GENESIS));
+
+            assert_eq!(rpc.chain_name().unwrap(), chain);
+            assert_eq!(
+                rpc.sequentia_network().unwrap(),
+                SimplicityNetwork::SequentiaRegtest {
+                    policy_asset: AssetId::from_str(LOCAL_POLICY_ASSET).unwrap(),
+                    genesis_hash: BlockHash::from_str(LOCAL_GENESIS).unwrap(),
+                },
+                "{chain}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_testnet_is_read_from_the_node() {
+        let testnet = SimplicityNetwork::SequentiaTestnet;
+        let rpc = connect(Node {
+            fee_market: true,
+            chain: "test",
+            genesis: testnet.genesis_block_hash().to_string(),
+            policy_asset: testnet.policy_asset().to_string(),
+        });
+
+        assert_eq!(rpc.sequentia_network().unwrap(), testnet);
+    }
+
+    /// Why `rpc`'s node is refused, when it is refused for the chain it runs.
+    fn refusal(rpc: &ElementsRpc) -> UnrecognisedChain {
+        match rpc.sequentia_network().unwrap_err() {
+            RpcError::UnrecognisedChain { url, reason } => {
+                assert_eq!(url, rpc.url);
+
+                *reason
+            }
+            other => panic!("the node was not refused for its chain: {other:?}"),
+        }
+    }
+
+    /// A mainnet node answers `getfeeexchangerates` like any Sequentia node, and its genesis is
+    /// not the testnet's. It is refused, and not taken for a local test chain.
+    #[test]
+    fn a_mainnet_node_is_refused() {
+        let rpc = connect(Node {
+            fee_market: true,
+            chain: "sequentia",
+            genesis: MAINNET_PLACEHOLDER_GENESIS.to_string(),
+            policy_asset: MAINNET_PLACEHOLDER_POLICY_ASSET.to_string(),
+        });
+
+        assert_eq!(
+            refusal(&rpc),
+            UnrecognisedChain::Mainnet {
+                genesis_hash: BlockHash::from_str(MAINNET_PLACEHOLDER_GENESIS).unwrap(),
+            }
+        );
+
+        let message = rpc.sequentia_network().unwrap_err().to_string();
+
+        assert!(message.contains(&rpc.url), "{message}");
+        assert!(message.contains("Sequentia mainnet"), "{message}");
+    }
+
+    /// The Bitcoin parent of a local chain is the same binary, and answers `getfeeexchangerates`
+    /// too. It is no Sequentia chain.
+    #[test]
+    fn a_bitcoin_mode_node_is_refused() {
+        let rpc = connect(Node {
+            fee_market: true,
+            chain: "regtest",
+            genesis: BITCOIN_REGTEST_GENESIS.to_string(),
+            policy_asset: NULL_ASSET.to_string(),
+        });
+
+        assert_eq!(
+            refusal(&rpc),
+            UnrecognisedChain::BitcoinMode {
+                chain: "regtest".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_node_on_an_unknown_chain_is_refused() {
+        // An empty name is no test chain either.
+        for chain in ["main", "liquidv1", "mychain", "test", ""] {
+            let rpc = connect(Node::sequentia(chain, LOCAL_GENESIS));
+
+            assert_eq!(
+                refusal(&rpc),
+                UnrecognisedChain::Unknown {
+                    chain: chain.to_string(),
+                    genesis_hash: BlockHash::from_str(LOCAL_GENESIS).unwrap(),
+                },
+                "{chain:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_node_that_does_not_name_its_chain_is_refused() {
+        let node = Node::sequentia("regtest", LOCAL_GENESIS);
+        let rpc = serve(move |method| match method {
+            "getblockchaininfo" => Ok(json!({ "blocks": 0 })),
+            other => node.answer(other),
+        });
+
+        assert!(matches!(
+            rpc.sequentia_network().unwrap_err(),
+            RpcError::ElementsRpcUnexpectedReturn(method) if method == "getblockchaininfo"
+        ));
+    }
+
+    #[test]
+    fn a_node_that_is_not_sequentia_is_refused_under_any_chain_name() {
+        for chain in ["elementsregtest", "regtest", "liquidv1"] {
+            let mut node = Node::sequentia(chain, LOCAL_GENESIS);
+            node.fee_market = false;
+
+            let rpc = connect(node);
+
+            assert!(!rpc.is_sequentia().unwrap());
+            assert!(matches!(
+                rpc.sequentia_network().unwrap_err(),
+                RpcError::NotSequentia(url) if url == rpc.url
+            ));
+        }
     }
 }

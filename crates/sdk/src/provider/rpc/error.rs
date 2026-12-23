@@ -16,6 +16,16 @@ pub enum RpcError {
     )]
     NotSequentia(String),
 
+    /// Error indicating the node is a Sequentia node on a chain this build cannot name: mainnet,
+    /// or a chain that is neither the testnet nor a local test chain.
+    #[error("The node at {url} is refused: {reason}")]
+    UnrecognisedChain {
+        /// The URL of the node.
+        url: String,
+        /// Which chain it runs, and why it is refused. Boxed to keep this error small.
+        reason: Box<crate::provider::UnrecognisedChain>,
+    },
+
     /// Error indicating a network this build refuses.
     #[error(transparent)]
     UnsupportedNetwork(#[from] crate::provider::UnsupportedNetwork),

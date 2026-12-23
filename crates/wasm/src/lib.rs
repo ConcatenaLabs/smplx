@@ -28,18 +28,30 @@ use smplx_sdk::transaction::{
 
 use wasm_bindgen::prelude::*;
 
-/// Resolves a network name to the Simplex SDK's network enum. This build speaks Sequentia's
-/// transaction encoding only, so the Liquid and Elements names are refused.
-fn network_from_str(network: &str) -> Result<SimplicityNetwork, JsError> {
+/// Why the name of Sequentia mainnet is refused: this build defines no mainnet.
+const MAINNET_UNDEFINED: &str = "Sequentia mainnet is not defined in this build of Simplex: its genesis block and \
+                                 policy asset are placeholders until the network launches. Use \"sequentia-testnet\"";
+
+/// Resolves a network name to the Simplex SDK's network enum, or says why the name is refused.
+/// This build speaks Sequentia's transaction encoding only, so the Liquid and Elements names are
+/// refused. So is Sequentia mainnet, by its own message and never under another network: no
+/// name falls back to a test network.
+fn resolve_network(network: &str) -> Result<SimplicityNetwork, String> {
     let refused = match network {
         "sequentia-testnet" | "sequentiatestnet" => return Ok(SimplicityNetwork::SequentiaTestnet),
+        "sequentia" | "sequentia-mainnet" | "sequentiamainnet" => return Err(MAINNET_UNDEFINED.to_string()),
         "liquid" => SimplicityNetwork::Liquid,
         "liquid-testnet" | "liquidtestnet" => SimplicityNetwork::LiquidTestnet,
         "elements-regtest" | "elementsregtest" | "regtest" => SimplicityNetwork::default_regtest(),
-        other => return Err(JsError::new(&format!("Unknown network: {other}"))),
+        other => return Err(format!("Unknown network: {other}")),
     };
 
-    Err(JsError::new(&UnsupportedNetwork(refused).to_string()))
+    Err(UnsupportedNetwork(refused).to_string())
+}
+
+/// [`resolve_network`], with its refusal as a JavaScript error.
+fn network_from_str(network: &str) -> Result<SimplicityNetwork, JsError> {
+    resolve_network(network).map_err(|refusal| JsError::new(&refusal))
 }
 
 /// Asset issuance details.
@@ -872,9 +884,51 @@ mod tests {
 
     use smplx_sdk::utils::asset_entropy;
 
-    use super::{ContractHash, Covenant, FromStr, Hash, IssuanceDetails, IssuanceReport, TransactionBuilder};
+    use super::{
+        ContractHash, Covenant, FromStr, Hash, IssuanceDetails, IssuanceReport, SimplicityNetwork, TransactionBuilder,
+        resolve_network,
+    };
 
     const TRIVIAL: &str = "fn main() { }";
+
+    #[test]
+    fn only_the_sequentia_testnet_resolves() {
+        for name in ["sequentia-testnet", "sequentiatestnet"] {
+            assert_eq!(resolve_network(name), Ok(SimplicityNetwork::SequentiaTestnet));
+        }
+    }
+
+    #[test]
+    fn sequentia_mainnet_is_refused_by_name() {
+        for name in ["sequentia", "sequentia-mainnet", "sequentiamainnet"] {
+            let refusal = resolve_network(name).unwrap_err();
+
+            assert!(
+                refusal.contains("Sequentia mainnet is not defined"),
+                "{name}: {refusal}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_other_name_falls_back_to_a_network() {
+        for name in [
+            "liquid",
+            "liquid-testnet",
+            "liquidtestnet",
+            "elements-regtest",
+            "elementsregtest",
+            "regtest",
+        ] {
+            let refusal = resolve_network(name).unwrap_err();
+
+            assert!(refusal.contains("is not a Sequentia network"), "{name}: {refusal}");
+        }
+
+        for name in ["", "mainnet", "Sequentia", "sequentia-regtest", "testnet"] {
+            assert_eq!(resolve_network(name), Err(format!("Unknown network: {name}")));
+        }
+    }
 
     #[test]
     fn state_leaf_that_is_not_a_full_slot_is_refused() {
