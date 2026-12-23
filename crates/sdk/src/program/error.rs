@@ -30,6 +30,12 @@ pub enum ProgramError {
         utxo_count: usize,
     },
 
+    /// Error indicating an input of the transaction lacks the output it spends. The environment a
+    /// program runs in holds every input's spent output at that input's index, so none may be
+    /// left out.
+    #[error("Input {0} does not carry the output it spends")]
+    MissingSpentOutput(usize),
+
     /// Error indicating the script pubkey present on the targeted UTXO differs from the expectation.
     #[error("Script pubkey mismatch: expected hash {expected_hash}, got {actual_hash}")]
     ScriptPubkeyMismatch {
