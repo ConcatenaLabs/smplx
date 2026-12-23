@@ -1,5 +1,6 @@
 use crate::program::ProgramError;
 use crate::provider::ProviderError;
+use crate::transaction::FeeDeltaOverflow;
 
 /// Core error types for the Signer component.
 #[derive(Debug, thiserror::Error)]
@@ -59,6 +60,11 @@ pub enum SignerError {
     /// Error indicating the transaction is not balanced.
     #[error("Transaction is not balanced or malformed")]
     Unbalanced(),
+
+    /// Error indicating the fee asset's inputs and outputs differ by more than one amount holds.
+    /// Boxed to keep this error small: the difference is a 128-bit integer.
+    #[error(transparent)]
+    FeeDeltaOverflow(Box<FeeDeltaOverflow>),
 
     /// Error indicating the transaction inputs cover an amount that is lower than the dust limit.
     #[error("Fee amount is too low: {0}")]
@@ -189,6 +195,12 @@ pub enum SignerError {
     /// Error indicating an expected witness field could not be found.
     #[error("Missing such witness field: {0}")]
     WtnsFieldNotFound(String),
+}
+
+impl From<FeeDeltaOverflow> for SignerError {
+    fn from(overflow: FeeDeltaOverflow) -> Self {
+        Self::FeeDeltaOverflow(Box::new(overflow))
+    }
 }
 
 /// Errors originating from manipulating witness paths and injecting values.

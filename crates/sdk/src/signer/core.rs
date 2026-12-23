@@ -610,9 +610,9 @@ impl Signer {
         };
 
         for utxo in signer_utxos {
-            let policy_amount_delta = fee_tx.calculate_fee_delta_in(fee_asset.asset);
+            let policy_amount_delta = fee_tx.calculate_fee_delta_in(fee_asset.asset)?;
 
-            if policy_amount_delta >= curr_fee.cast_signed()
+            if i128::from(policy_amount_delta) >= i128::from(curr_fee)
                 && let Some(result) = try_estimate(&fee_tx, policy_amount_delta, &mut curr_fee)?
             {
                 return Ok(result);
@@ -624,9 +624,9 @@ impl Signer {
         }
 
         // need to try one more time after the loop
-        let policy_amount_delta = fee_tx.calculate_fee_delta_in(fee_asset.asset);
+        let policy_amount_delta = fee_tx.calculate_fee_delta_in(fee_asset.asset)?;
 
-        if policy_amount_delta >= curr_fee.cast_signed()
+        if i128::from(policy_amount_delta) >= i128::from(curr_fee)
             && let Some(result) = try_estimate(&fee_tx, policy_amount_delta, &mut curr_fee)?
         {
             return Ok(result);
@@ -643,7 +643,7 @@ impl Signer {
     /// dynamically estimated required fee.
     pub fn finalize_strict(&self, tx: &FinalTransaction, fee_rate: f32) -> Result<(Transaction, u64), SignerError> {
         let fee_asset = self.fee_asset_quote(tx)?;
-        let policy_amount_delta = tx.calculate_fee_delta_in(fee_asset.asset);
+        let policy_amount_delta = tx.calculate_fee_delta_in(fee_asset.asset)?;
 
         if policy_amount_delta < 1 {
             return Err(SignerError::DustAmount(policy_amount_delta));
@@ -666,7 +666,7 @@ impl Signer {
     /// Returns a `SignerError` if the transaction cannot be signed.
     pub fn estimate_fee(&self, tx: &FinalTransaction, fee_rate: f32) -> Result<u64, SignerError> {
         let fee_asset = self.fee_asset_quote(tx)?;
-        let available_delta = tx.calculate_fee_delta_in(fee_asset.asset).max(0).cast_unsigned();
+        let available_delta = tx.calculate_fee_delta_in(fee_asset.asset)?.max(0).cast_unsigned();
         let estimate = self.estimate_tx(tx.clone(), fee_rate, &fee_asset, available_delta);
 
         ProgramLogger::flush_logs();
@@ -686,7 +686,7 @@ impl Signer {
     /// if its inputs do not cover the fee (`NotEnoughFeeAmount`).
     pub fn estimate_spend(&self, tx: &FinalTransaction, fee_rate: f32) -> Result<SpendEstimate, SignerError> {
         let fee_asset = self.fee_asset_quote(tx)?;
-        let available = tx.calculate_fee_delta_in(fee_asset.asset);
+        let available = tx.calculate_fee_delta_in(fee_asset.asset)?;
         let estimate = self.estimate_tx(tx.clone(), fee_rate, &fee_asset, available.max(0).cast_unsigned());
 
         ProgramLogger::flush_logs();
