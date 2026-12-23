@@ -12,4 +12,4 @@ anyhow = { version = "1.0.101" }
 # Sequentia's transaction encoding for every crate that names `elements`; see
 # SEQUENTIA.md at the root of this repository.
 [patch.crates-io]
-elements = { git = "https://github.com/ConcatenaLabs/SWK", rev = "87a9f5e7f98356a2c00712884019079566aacfec" }
+elements = { git = "https://github.com/ConcatenaLabs/SWK", rev = "fec7b47c2d32d422b918ea61d30a3988cf643771" }

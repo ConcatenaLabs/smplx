@@ -46,7 +46,7 @@ crates.io `elements` has no `sequentia` feature.
 smplx-std = { git = "https://github.com/ConcatenaLabs/smplx" }
 
 [patch.crates-io]
-elements = { git = "https://github.com/ConcatenaLabs/SWK", rev = "87a9f5e7f98356a2c00712884019079566aacfec" }
+elements = { git = "https://github.com/ConcatenaLabs/SWK", rev = "fec7b47c2d32d422b918ea61d30a3988cf643771" }
 ```
 
 The patch must name the same SWK commit as this repository's `Cargo.toml`.
