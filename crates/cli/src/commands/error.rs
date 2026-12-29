@@ -53,9 +53,6 @@ pub enum InitError {
     #[error("Failed to create directories at '{1}': {0}")]
     CreateDirs(std::io::Error, PathBuf),
 
-    #[error("Failed to fetch crate info from crates.io: {0}")]
-    CratesIoFetch(String),
-
     #[error("Cannot auto-detect package name from path: {0}")]
     PackageName(PathBuf),
 

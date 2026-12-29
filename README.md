@@ -42,8 +42,6 @@ Optionally, initialize a new project:
 simplex init <name>
 ```
 
-The `Cargo.toml` it writes names `smplx-std` from crates.io; replace that dependency with the lines from SEQUENTIA.md.
-
 ## Usage
 
 Simplex is a zero-config framework. However, it requires a `simplex.toml` file to exist in the project root. The default configuration is the following:
