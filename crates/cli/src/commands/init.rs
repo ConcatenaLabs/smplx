@@ -5,6 +5,9 @@ use crate::commands::error::InitError;
 use crate::config::INIT_CONFIG;
 
 pub const SIMPLEX_CRATE_NAME: &str = "smplx-std";
+pub const SIMPLEX_REPO_URL: &str = "https://github.com/ConcatenaLabs/smplx";
+pub const SWK_REPO_URL: &str = "https://github.com/ConcatenaLabs/SWK";
+pub const SWK_ELEMENTS_REV: &str = "fec7b47c2d32d422b918ea61d30a3988cf643771";
 
 pub struct Init;
 
@@ -15,7 +18,7 @@ impl Init {
     /// `Cargo.toml`, source files, test templates, and configuration files) in place.
     ///
     /// # Errors
-    /// Returns a `CommandError` if creating directories, writing project files, or fetching the latest crate version from `crates.io` fails.
+    /// Returns a `CommandError` if creating directories or writing project files fails.
     pub fn run(smplx_conf_path: impl AsRef<Path>) -> Result<(), CommandError> {
         Self::generate_lib_inplace(&smplx_conf_path)?;
 
@@ -45,15 +48,26 @@ impl Init {
             manifest["package"]["version"] = toml_edit::value("0.1.0");
             manifest["package"]["edition"] = toml_edit::value("2024");
 
+            let mut smplx_dep = toml_edit::InlineTable::new();
+            smplx_dep.insert("git", SIMPLEX_REPO_URL.into());
+
             let mut dep_table = toml_edit::Table::default();
-            dep_table.insert(
-                SIMPLEX_CRATE_NAME,
-                toml_edit::Item::Value(toml_edit::Value::String(toml_edit::Formatted::new(
-                    Self::get_smplx_max_version()?,
-                ))),
-            );
+            dep_table.insert(SIMPLEX_CRATE_NAME, toml_edit::value(smplx_dep));
 
             manifest["dependencies"] = toml_edit::Item::Table(dep_table);
+
+            let mut elements_patch = toml_edit::InlineTable::new();
+            elements_patch.insert("git", SWK_REPO_URL.into());
+            elements_patch.insert("rev", SWK_ELEMENTS_REV.into());
+
+            let mut crates_io_patch = toml_edit::Table::new();
+            crates_io_patch.insert("elements", toml_edit::value(elements_patch));
+
+            let mut patch_table = toml_edit::Table::new();
+            patch_table.set_implicit(true);
+            patch_table.insert("crates-io", toml_edit::Item::Table(crates_io_patch));
+
+            manifest["patch"] = toml_edit::Item::Table(patch_table);
             manifest
         };
 
@@ -61,7 +75,7 @@ impl Init {
         let default_test_file_content: &[u8] = {
             b"\
 /// For a complete working example, browse the source at:
-/// <https://github.com/BlockstreamResearch/smplx/blob/master/examples/basic/tests/basic_test.rs>
+/// <https://github.com/ConcatenaLabs/smplx/blob/master/examples/basic/tests/basic_test.rs>
 #[simplex::test]
 fn dummy_test(context: simplex::TestContext) {
     // your test code here
@@ -103,28 +117,6 @@ fn main() {
             .ok_or_else(|| InitError::NonUnicodeName(format!("{}", file_name.display())))?;
 
         Ok(format!("simplex_{file_name}"))
-    }
-
-    fn get_smplx_max_version() -> Result<String, InitError> {
-        let url = format!("https://crates.io/api/v1/crates/{SIMPLEX_CRATE_NAME}");
-
-        let response = minreq::get(&url)
-            .with_header("User-Agent", "simplex_generator")
-            .send()
-            .map_err(|e| InitError::CratesIoFetch(format!("Failed to fetch crate info: {e}")))?;
-
-        let body = response
-            .as_str()
-            .map_err(|e| InitError::CratesIoFetch(format!("Invalid response body: {e}")))?;
-
-        let json: serde_json::Value =
-            serde_json::from_str(body).map_err(|e| InitError::CratesIoFetch(format!("Failed to parse JSON: {e}")))?;
-
-        let latest_version = json["crate"]["max_stable_version"]
-            .as_str()
-            .ok_or_else(|| InitError::CratesIoFetch("Could not find max_version in response".to_string()))?;
-
-        Ok(latest_version.to_string())
     }
 
     fn write_to_file(path: impl AsRef<Path>, content: impl AsRef<[u8]>) -> Result<(), InitError> {
@@ -190,5 +182,109 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), "pub mod artifacts;\n");
 
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn init_writes_sequentia_manifest_and_example_link() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let pid = std::process::id();
+        let path = std::env::temp_dir().join(format!("smplx-init-test-{pid}-{unique}"));
+        fs::create_dir(&path).unwrap();
+        let root = TempDir(path);
+        let project = root.0.join("demo");
+        fs::create_dir(&project).unwrap();
+
+        Init::run(project.join("Simplex.toml")).unwrap();
+
+        let manifest_raw = fs::read_to_string(project.join("Cargo.toml")).unwrap();
+        let expected_manifest = format!(
+            "[package]\n\
+             name = \"simplex_demo\"\n\
+             version = \"0.1.0\"\n\
+             edition = \"2024\"\n\
+             \n\
+             [dependencies]\n\
+             {SIMPLEX_CRATE_NAME} = {{ git = \"{SIMPLEX_REPO_URL}\" }}\n\
+             \n\
+             [patch.crates-io]\n\
+             elements = {{ git = \"{SWK_REPO_URL}\", rev = \"{SWK_ELEMENTS_REV}\" }}\n"
+        );
+        assert_eq!(manifest_raw, expected_manifest);
+
+        let manifest: toml::Value = toml::from_str(&manifest_raw).unwrap();
+        assert_eq!(manifest["package"]["name"].as_str(), Some("simplex_demo"));
+        assert_eq!(manifest["package"]["version"].as_str(), Some("0.1.0"));
+        assert_eq!(manifest["package"]["edition"].as_str(), Some("2024"));
+
+        let smplx_dep = manifest["dependencies"][SIMPLEX_CRATE_NAME]
+            .as_table()
+            .expect("smplx-std dependency must be a table");
+        assert_eq!(
+            smplx_dep.get("git").and_then(toml::Value::as_str),
+            Some(SIMPLEX_REPO_URL)
+        );
+        assert!(smplx_dep.get("version").is_none());
+
+        let elements_patch = manifest["patch"]["crates-io"]["elements"]
+            .as_table()
+            .expect("elements patch must be present");
+        assert_eq!(
+            elements_patch.get("git").and_then(toml::Value::as_str),
+            Some(SWK_REPO_URL)
+        );
+        assert_eq!(
+            elements_patch.get("rev").and_then(toml::Value::as_str),
+            Some(SWK_ELEMENTS_REV)
+        );
+
+        let test_src = fs::read_to_string(project.join("tests/p2pk_test.rs")).unwrap();
+        let expected_example_url = format!("{SIMPLEX_REPO_URL}/blob/master/examples/basic/tests/basic_test.rs");
+        assert!(test_src.contains(&expected_example_url));
+        assert!(!test_src.contains("BlockstreamResearch"));
+
+        assert!(project.join("Simplex.toml").is_file());
+        assert!(project.join("src/lib.rs").is_file());
+        assert!(project.join("simf/p2pk.simf").is_file());
+        assert!(project.join(".gitignore").is_file());
+    }
+
+    #[test]
+    fn init_swk_patch_matches_workspace_manifest_and_docs() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        assert!(repo_root.join("examples/basic/tests/basic_test.rs").is_file());
+
+        for rel in ["Cargo.toml", "examples/basic/Cargo.toml"] {
+            let raw = fs::read_to_string(repo_root.join(rel)).unwrap();
+            let doc: toml::Value = toml::from_str(&raw).unwrap();
+            let elements = doc["patch"]["crates-io"]["elements"]
+                .as_table()
+                .expect("elements patch in manifest");
+            assert_eq!(
+                elements.get("git").and_then(toml::Value::as_str),
+                Some(SWK_REPO_URL),
+                "{rel} SWK git URL differs from init.rs"
+            );
+            assert_eq!(
+                elements.get("rev").and_then(toml::Value::as_str),
+                Some(SWK_ELEMENTS_REV),
+                "{rel} SWK rev differs from init.rs"
+            );
+        }
+
+        let docs = fs::read_to_string(repo_root.join("SEQUENTIA.md")).unwrap();
+        let expected_dep = format!("{SIMPLEX_CRATE_NAME} = {{ git = \"{SIMPLEX_REPO_URL}\" }}");
+        let expected_patch = format!("elements = {{ git = \"{SWK_REPO_URL}\", rev = \"{SWK_ELEMENTS_REV}\" }}");
+        assert!(docs.contains(&expected_dep), "SEQUENTIA.md missing {expected_dep}");
+        assert!(docs.contains(&expected_patch), "SEQUENTIA.md missing {expected_patch}");
     }
 }
