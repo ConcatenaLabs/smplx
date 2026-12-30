@@ -28,7 +28,11 @@ use super::error::BuildError;
 
 const METADATA_FILENAME: &str = "metadata.json";
 
-pub struct ArtifactsGenerator {}
+#[derive(Default)]
+pub struct ArtifactsGenerator {
+    /// Permit jets unsafe on Sequentia for this invocation only.
+    pub allow_banned_jets: bool,
+}
 
 /// A single processed (flattened) `.simf` file with all metadata needed for binding generation.
 ///
@@ -63,7 +67,18 @@ struct SourceEntry {
 }
 
 impl ArtifactsGenerator {
+    /// Generate artifacts with the default Sequentia checks enabled.
     pub fn generate_artifacts(
+        out_dir: impl AsRef<Path>,
+        base_dir: impl AsRef<Path>,
+        simfs: &[impl AsRef<Path>],
+        validated_deps: &ValidatedDeps,
+    ) -> Result<(), BuildError> {
+        Self::default().generate(out_dir, base_dir, simfs, validated_deps)
+    }
+
+    pub fn generate(
+        &self,
         out_dir: impl AsRef<Path>,
         base_dir: impl AsRef<Path>,
         simfs: &[impl AsRef<Path>],
@@ -85,7 +100,7 @@ impl ArtifactsGenerator {
 
         let artifacts = simfs
             .iter()
-            .map(|s| Self::process_simf(s.as_ref(), base_dir, validated_deps, &simf_out_dir, &mut metadata))
+            .map(|s| self.process_simf(s.as_ref(), base_dir, validated_deps, &simf_out_dir, &mut metadata))
             .collect::<Result<Vec<_>, _>>()?;
 
         let file = std::fs::File::create(&json_metadata_file)?;
@@ -117,6 +132,7 @@ impl ArtifactsGenerator {
     /// All path and name information needed for downstream stages is captured
     /// here so later steps never need to re-derive anything.
     fn process_simf(
+        &self,
         source: &Path,
         base_dir: &Path,
         validated_deps: &ValidatedDeps,
@@ -130,11 +146,10 @@ impl ArtifactsGenerator {
 
         let mirrored_path = simf_out_dir.join(&relative_path);
 
+        let source_entry = self.process_content(source, base_dir, validated_deps)?;
         if let Some(parent) = mirrored_path.parent() {
             fs::create_dir_all(parent)?;
         }
-
-        let source_entry = Self::process_content(source, base_dir, validated_deps)?;
         fs::write(&mirrored_path, &source_entry.content)?;
 
         let relative_path_str = relative_path.display().to_string();
@@ -153,6 +168,7 @@ impl ArtifactsGenerator {
 
     /// Reads and processes the content of a `.simf` file.
     fn process_content(
+        &self,
         source: &Path,
         project_root: &Path,
         validated_deps: &ValidatedDeps,
@@ -162,18 +178,21 @@ impl ArtifactsGenerator {
         let canon_source_file = CanonSourceFile::new(canon_source, Arc::from(content));
         let dependency_map = Self::build_dependency_map(validated_deps, project_root)?;
 
+        let features = UnstableFeatures::all();
         let template = TemplateProgram::new_with_dep(
             canon_source_file.clone(),
             &dependency_map,
-            &UnstableFeatures::all(),
+            &features,
             Box::new(ElementsJetHinter),
         )
         .map_err(|diags| BuildError::DryRun(diags.to_string()))?;
-        let flattened = TemplateProgram::flatten(canon_source_file, &dependency_map, &UnstableFeatures::all())
+        let flattened = TemplateProgram::flatten(canon_source_file, &dependency_map, &features)
+            .map_err(|diags| BuildError::Flattening(diags.to_string()))?;
+        let deployed = TemplateProgram::new_with_unstable(flattened.as_str(), &features, Box::new(ElementsJetHinter))
             .map_err(|diags| BuildError::Flattening(diags.to_string()))?;
 
         Ok(SourceEntry {
-            cmr: ContractId::from_template(&template)?,
+            cmr: ContractId::from_templates(source, &template, &deployed, self.allow_banned_jets)?,
             content: flattened,
         })
     }

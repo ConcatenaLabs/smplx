@@ -1392,6 +1392,7 @@ dependencies = [
  "smplx-regtest",
  "smplx-sdk",
  "smplx-test",
+ "tempfile",
  "thiserror",
  "toml 0.9.12+spec-1.1.0",
  "toml_edit",

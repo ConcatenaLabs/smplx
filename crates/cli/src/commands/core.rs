@@ -27,8 +27,12 @@ pub enum Command {
         #[arg(value_name = "DEP")]
         deps: Vec<String>,
     },
-    /// Generates the simplicity contracts artifacts
-    Build,
+    /// Generates Simplicity contract artifacts
+    Build {
+        /// Allow jets unsafe on Sequentia for this build only
+        #[arg(long)]
+        allow_banned_jets: bool,
+    },
     /// Cleans Simplex artifacts in the current directory
     Clean {
         #[command(flatten)]

@@ -1,26 +1,51 @@
 use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Serialize, Serializer};
 
 use simplicityhl::num::U256;
-use simplicityhl::simplicity::Cmr;
+use simplicityhl::simplicity::{Cmr, CommitNode};
 use simplicityhl::types::{TypeInner, UIntType};
 use simplicityhl::value::{UIntValue, ValueConstructible};
 use simplicityhl::{Arguments, Parameters, ResolvedType, TemplateProgram, Value};
 
 use crate::error::BuildError;
+use crate::lint::check_banned_jets;
 
 /// The CMR of a contract compiled with default arguments.
 pub(crate) struct ContractId(Cmr);
 
 impl ContractId {
-    /// # Errors
-    /// Returns a `BuildError` if a parameter type is unsupported, or if the program does not compile.
-    pub(crate) fn from_template(template: &TemplateProgram) -> Result<Self, BuildError> {
+    /// The flattened source embedded in the bindings must commit to the same
+    /// program as the entry point compiled with its dependency map.
+    pub(crate) fn from_templates(
+        source: &Path,
+        resolved: &TemplateProgram,
+        flattened: &TemplateProgram,
+        allow_banned_jets: bool,
+    ) -> Result<Self, BuildError> {
+        let built = Self::compile(resolved)?;
+        let deployed = Self::compile(flattened)?;
+        if built.cmr() != deployed.cmr() {
+            return Err(BuildError::Flattening(format!(
+                "{}: dependency map root {} differs from flattened program root {}",
+                source.display(),
+                built.cmr(),
+                deployed.cmr()
+            )));
+        }
+        if !allow_banned_jets {
+            check_banned_jets(source, &deployed, &built)?;
+        }
+        Ok(Self(deployed.cmr()))
+    }
+
+    fn compile(template: &TemplateProgram) -> Result<Arc<CommitNode>, BuildError> {
         let arguments = Self::default_arguments(template.parameters())?;
         let compiled = template.instantiate(arguments, false).map_err(BuildError::DryRun)?;
 
-        Ok(Self(compiled.commit().cmr()))
+        Ok(compiled.commit())
     }
 
     /// Real arguments live in user code and do not exist at build time,
@@ -80,5 +105,24 @@ impl ContractId {
 impl Serialize for ContractId {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.collect_str(&self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use simplicityhl::ast::ElementsJetHinter;
+
+    use super::*;
+
+    #[test]
+    fn opting_out_does_not_allow_mismatched_programs() {
+        let resolved = TemplateProgram::new("fn main() {}", Box::new(ElementsJetHinter)).unwrap();
+        let flattened = TemplateProgram::new(
+            "fn main() { assert!(jet::le_32(2, jet::version())); }",
+            Box::new(ElementsJetHinter),
+        )
+        .unwrap();
+        let result = ContractId::from_templates(Path::new("contract.simf"), &resolved, &flattened, true);
+        assert!(matches!(result, Err(BuildError::Flattening(_))));
     }
 }
