@@ -1740,6 +1740,55 @@ mod tests {
     }
 
     #[test]
+    fn wallet_signature_commits_to_the_denomination_after_a_pset_round_trip() {
+        use crate::transaction::partial_input::IssuanceInput;
+        use simplicityhl::elements::encode::{deserialize, serialize};
+
+        let signer = sequentia_signer();
+        let policy = signer.network.policy_asset();
+        let script = signer.get_address().script_pubkey();
+        let mut coin = TxOut::new_fee(5_000, policy);
+        coin.script_pubkey = script.clone();
+        let funding = PartialInput::new(UTXO {
+            outpoint: OutPoint::new(Txid::from_byte_array([1; 32]), 0),
+            txout: coin,
+            secrets: None,
+        });
+
+        for denomination in [0, 2] {
+            let mut ft = FinalTransaction::new();
+            let issued = ft.add_issuance_input(
+                funding.clone(),
+                IssuanceInput::new_issuance(100, 0, [2; 32])
+                    .with_denomination(denomination)
+                    .unwrap(),
+                RequiredSignature::NativeEcdsa,
+            );
+            ft.add_output(PartialOutput::new(script.clone(), 100, issued.asset_id));
+            ft.add_output(PartialOutput::new(Script::new(), 5_000, policy));
+
+            let (pst, _) = ft.extract_pst();
+            let restored: PartiallySignedTransaction = deserialize(&serialize(&pst)).unwrap();
+            assert_eq!(restored, pst);
+            let (key, signature) = signer.sign_input(&restored, 0, None).unwrap();
+            let mut tx = restored.extract_tx().unwrap();
+            assert_eq!(tx.input[0].asset_issuance.denomination, denomination);
+            assert_eq!(serialize(&tx.input[0].asset_issuance).last(), Some(&denomination));
+
+            let verify = |tx: &Transaction| {
+                let message = restored
+                    .sighash_msg(0, &mut SighashCache::new(tx), None, signer.network.genesis_block_hash())
+                    .unwrap()
+                    .to_secp_msg();
+                signer.secp.verify_ecdsa(&message, &signature, &key.inner)
+            };
+            verify(&tx).unwrap();
+            tx.input[0].asset_issuance.denomination = 8;
+            assert!(verify(&tx).is_err());
+        }
+    }
+
+    #[test]
     fn on_sequentia_the_fee_is_paid_in_the_one_asset_moved() {
         let signer = sequentia_signer();
         let gold = AssetId::from_slice(&[0x07; 32]).unwrap();

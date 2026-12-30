@@ -32,7 +32,7 @@ networks, the regtest chain).
 | Change | Explicit. It is blinded only when the transaction spends a confidential input and has no other blinded output, because it cannot balance otherwise. An output is confidential only when the holder asks for it with a blinding key. Change is kept when the node would relay it and added to the fee only when it would not: see below |
 | Keys | The signer keeps contract keys apart from wallet keys. Its wallet keys, under `m/84h/{coin}h/0h`, hold its funding and change and sign its own inputs. Simplicity programs and tapscript leaves are signed with contract keys under `m/8383h/{coin}h/0h` (`CONTRACT_KEY_PURPOSE`); `Signer::get_schnorr_public_key` is the one at `0/0` there, and an input's `derivation_path` is read relative to whichever account its kind uses. A contract key signs the transaction's signature hash or a tagged hash of it; it signs a `SigMessage::Custom` message only for a program declared with `Program::with_custom_sig_message`, and refuses otherwise with `SignerError::CustomSigMessageUndeclared` |
 | Reissuance | Explicit tokens, Sequentia's default, reissue: the input's nonce is the token's asset blinding factor for a confidential token and the fixed non-null value one for an explicit token (`EXPLICIT_TOKEN_REISSUANCE_NONCE`), which the node accepts as the reissuance flag. A null nonce would make the node read a new issuance |
-| Issuance denomination | Every issuance made through this framework has denomination 8: see the limit below |
+| Issuance denomination | `IssuanceInput::new_issuance` defaults to 8 decimal places. Use `.with_denomination(2)?` for two decimal places or `.with_denomination(0)?` for whole units. Amounts stay in atoms |
 | Local chain | `sequentiad` runs two nodes: a Bitcoin-mode regtest parent and an `elementsregtest` custom chain anchored to it, so headers carry a Bitcoin anchor as on every live chain. Simplicity is active from genesis, addresses are unblinded and the open fee market is on. Scripts are checked on one thread, so a block the node refuses names the script failure rather than a bare `block-validation-failed`. The chain is read over the node's RPC alone; no indexer runs |
 
 ## Using it in a project
@@ -230,14 +230,18 @@ scripts/check-simplicity-pins.sh Cargo.lock ../sequentia-contracts/Cargo.lock
 
 ## Limits
 
-- **Issuance denomination.** A Sequentia issuance carries the asset's
-  denomination, and the node reads it from the transaction, but a PSET has no
-  field for it, so every issuance this framework builds has the default, 8. An
-  issuer who wants another denomination builds the issuance outside the PSET path
-  today. Lifting the limit needs a denomination on `IssuanceInput`, carried
-  through the PSET in a proprietary field (or set on the extracted transaction
-  before signing, since the signature hash commits to the issuance), and a test
-  that a node reports the denomination chosen.
+- **Issuance denomination.** `IssuanceInput::with_denomination` accepts
+  `0..=18`, the range supported by Sequentia's issuance RPCs, and returns
+  `InvalidDenomination` above 18. The asset registry accepts precision only up
+  to 8. The initial issuance sets the asset's display precision. A reissuance
+  cannot change it.
+
+  Both constructors default to 8. For any other value the SDK uses the
+  proprietary `sequentia` PSET input field (subtype `0x00`). Preserve that
+  field when passing a PSET between signers. Extraction reads it before
+  signing and uses 8 when it is absent. The
+  [reissuance example](examples/basic/tests/reissuance_test.rs) checks that
+  the node reports the chosen denomination after confirmation.
 
 ## Running the example
 
