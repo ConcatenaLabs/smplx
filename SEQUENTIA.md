@@ -26,7 +26,7 @@ networks, the regtest chain).
 | Networks | `SimplicityNetwork::SequentiaTestnet` (address prefixes `tb` and, for confidential addresses, `tsqb`) and `SimplicityNetwork::SequentiaRegtest { policy_asset, genesis_hash }` for a local chain. The mainnet is not defined: the genesis block and policy asset in the node's chain parameters are placeholders until it launches, and the name `sequentia` is refused wherever a network is named. The Liquid and Elements variants remain in the enum so upstream code builds, and are refused at runtime (`SimplicityNetwork::require_sequentia`) |
 | Which node | A node reached over RPC is identified by asking it, never by a configuration key: a Sequentia node answers `getfeeexchangerates`, which no Elements node has, and any other node is refused (`RpcError::NotSequentia`). Its chain is not guessed either. The testnet is known by its genesis block, and must report the testnet's policy asset with it: a node that gives that genesis with another policy asset, or with none, is refused. A local chain is known by the name `getblockchaininfo` gives it, one of `regtest`, `sequentia-regtest` and `elementsregtest`, and by having a policy asset: a chain in Bitcoin mode, as the node's own `-chain=regtest` is, has none. A node on any other chain is refused (`RpcError::UnrecognisedChain`), a mainnet node (`-chain=sequentia`) included, whatever genesis block it reports: it is never taken for the testnet or for a local chain, which would give it `ert` addresses and test-network keys. `SimplicityNetwork::from_sequentia_chain` is that rule |
 | Fees | Fees are payable in any asset the node accepts. The signer pays in the asset set with `Signer::with_fee_asset`, or else in the one asset a transaction moves; when a transaction moves several assets and none is set, it refuses. A reissuance token and an asset the transaction creates are never chosen. No asset, the policy asset included, is a fallback. The fee is computed in the node's reference unit, `ceil(rate × vsize / 1000)` in integers as the node computes it, and converted at the node's exchange rate for that asset, rounding up. Fees are charged on full weight, as a Sequentia node does by default |
-| Exchange rates | The signer reads the node's rate at every quote through a provider that has the table: `RpcProvider`, or `SimplexProvider` through its node. On the testnet that means a Sequentia node's RPC; an Esplora indexer has no rate table, and a signer with only an `EsploraProvider` refuses fees with `SignerError::NoFeeExchangeRateSource`. `Signer::with_fee_exchange_rate` sets a rate by hand for ten minutes (`FEE_EXCHANGE_RATE_OVERRIDE_LIFETIME`; `with_fee_exchange_rate_for` takes another lifetime), after which a fee in that asset is refused with `SignerError::FeeExchangeRateExpired` until the rate is set again. In a browser build the SDK has no clock, and a rate set by hand does not age |
+| Exchange rates | The signer reads the node's rate at every quote through a provider that has the table: `RpcProvider`, or `SimplexProvider` through its node. On the testnet that means a Sequentia node's RPC; an Esplora indexer has no rate table, and a signer with only an `EsploraProvider` refuses fees with `SignerError::NoFeeExchangeRateSource`. `Signer::with_fee_exchange_rate` sets a rate by hand for ten minutes (`FEE_EXCHANGE_RATE_OVERRIDE_LIFETIME`; `with_fee_exchange_rate_for` takes another lifetime), after which a fee in that asset is refused with `SignerError::FeeExchangeRateExpired` until the rate is set again. In a browser, the Rust SDK needs a host clock to expire rates. The wasm bindings supply one |
 | Sends | No asset is a default, so a send names its asset: `Signer::send`, which assumes the policy asset, is refused with `SignerError::AssetUnnamed`. Use `Signer::send_asset` |
 | Simplicity budget | A spend earns four weight units of execution budget per byte of its witness, plus 50, up to 4,000,050; Elements gives one. An annex relays on a Simplicity leaf only when it is zeros, at most 100,000 bytes, and exactly as large as the program's cost needs. The signer pads a program that costs more than its witness earns with that annex (see below) |
 | Change | Explicit. It is blinded only when the transaction spends a confidential input and has no other blinded output, because it cannot balance otherwise. An output is confidential only when the holder asks for it with a blinding key. Change is kept when the node would relay it and added to the fee only when it would not: see below |
@@ -190,6 +190,20 @@ input's cost bound, the budget its witness earns and its padding.
 
 The fee rate is in the node's reference unit per 1,000 vbytes; the fee is that
 amount converted into the fee asset at the node's exchange rate, rounded up.
+
+In the wasm bindings, pass the fee asset's hex id and the positive integer rate
+from the node's `getfeeexchangerates` table. Refresh the rate before each
+transaction. Rates expire after ten minutes. For a cached rate, pass its
+observation time as a third argument in Unix milliseconds (`BigInt(observedAtMs)`).
+
+```js
+signer.setFeeAsset(assetId); // Optional with a single eligible asset.
+signer.setFeeExchangeRate(assetId, BigInt(rate));
+const estimate = signer.estimateFee(builder, feeRate);
+const signed = signer.finalizeTransaction(builder, feeRate);
+```
+
+Both `estimate` and `signed.feeSats` are in atoms of the fee asset.
 
 ## Change and dust
 

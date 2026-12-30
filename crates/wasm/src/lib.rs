@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use elements_miniscript::bitcoin::PublicKey;
 use elements_miniscript::bitcoin::bip32::DerivationPath;
@@ -18,6 +19,7 @@ use simplicityhl::elements::{self, Sequence};
 use simplicityhl::elements::{AssetId, ContractHash, LockTime, OutPoint, Script, TxOut, TxOutSecrets, Txid};
 use simplicityhl::{Arguments, TemplateProgram, UnstableFeatures, WitnessValues};
 
+use smplx_sdk::constants::FEE_EXCHANGE_RATE_OVERRIDE_LIFETIME;
 use smplx_sdk::program::{ArgumentsTrait, Program, WitnessTrait};
 use smplx_sdk::provider::{SimplicityNetwork, UnsupportedNetwork};
 use smplx_sdk::signer::Signer;
@@ -365,10 +367,58 @@ impl WalletSigner {
         hex::encode(self.signer.get_blinding_public_key().to_bytes())
     }
 
-    /// Reports what an assembled transaction would cost in fees, in satoshis.
+    /// Selects the asset for fees and change. Without an explicit selection the
+    /// signer infers the asset only when the transaction has one eligible asset.
     ///
     /// # Errors
-    /// Returns an error if the transaction cannot be signed.
+    /// Returns an error if the asset id cannot be parsed.
+    #[wasm_bindgen(js_name = setFeeAsset)]
+    pub fn set_fee_asset(&mut self, asset_hex: &str) -> Result<(), JsError> {
+        let asset = AssetId::from_str(asset_hex).map_err(|e| JsError::new(&format!("Invalid asset id: {e}")))?;
+        self.signer.set_fee_asset(asset);
+
+        Ok(())
+    }
+
+    /// Sets or refreshes an asset's rate for ten minutes from observation.
+    /// Pass the integer from `getfeeexchangerates` as a JavaScript `bigint`
+    /// (`100000000n` is par). A zero rate disables fees in this asset.
+    /// For a cached rate, pass the time it was read in Unix milliseconds as a
+    /// `bigint`. Omitting the timestamp means the rate was read just now.
+    ///
+    /// # Errors
+    /// Returns an error if the asset id cannot be parsed or the timestamp is in the future.
+    #[wasm_bindgen(js_name = setFeeExchangeRate)]
+    pub fn set_fee_exchange_rate(
+        &mut self,
+        asset_hex: &str,
+        rate: u64,
+        observed_at_ms: Option<u64>,
+    ) -> Result<(), JsError> {
+        let asset = AssetId::from_str(asset_hex).map_err(|e| JsError::new(&format!("Invalid asset id: {e}")))?;
+        // Use wall time only to date a cached quote. Measure subsequent elapsed time monotonically.
+        let initial_age = match observed_at_ms {
+            Some(ms) => web_time::UNIX_EPOCH
+                .elapsed()
+                .ok()
+                .and_then(|now| now.checked_sub(Duration::from_millis(ms)))
+                .ok_or_else(|| JsError::new("Fee exchange rate timestamp is in the future"))?,
+            None => Duration::ZERO,
+        };
+        let set_at = web_time::Instant::now();
+        self.signer
+            .set_fee_exchange_rate_with_clock(asset, rate, FEE_EXCHANGE_RATE_OVERRIDE_LIFETIME, move || {
+                initial_age + set_at.elapsed()
+            });
+
+        Ok(())
+    }
+
+    /// Estimates the fee in atoms of the fee asset. The fee rate is in the node's
+    /// reference units per 1,000 vbytes.
+    ///
+    /// # Errors
+    /// Returns an error if the fee asset or its rate is unavailable, or signing fails.
     #[wasm_bindgen(js_name = estimateFee)]
     pub fn estimate_fee(&self, builder: &TransactionBuilder, fee_rate: f32) -> Result<u64, JsError> {
         self.signer
@@ -376,10 +426,12 @@ impl WalletSigner {
             .map_err(|e| JsError::new(&format!("Could not estimate the transaction fee: {e}")))
     }
 
-    /// Blinds, signs and finalizes an assembled transaction.
+    /// Blinds, signs and finalizes an assembled transaction at a fee rate in the
+    /// node's reference units per 1,000 vbytes. The fee is in atoms of the fee asset.
     ///
     /// # Errors
-    /// Returns an error if the transaction cannot be balanced, blinded, signed or finalized.
+    /// Returns an error if the fee asset or its rate is unavailable, or the transaction
+    /// cannot be balanced, blinded, signed or finalized.
     #[wasm_bindgen(js_name = finalizeTransaction)]
     pub fn finalize_transaction(
         &self,
@@ -862,7 +914,7 @@ impl SignedTransaction {
         self.txid.clone()
     }
 
-    /// The fee it pays, in satoshis.
+    /// The fee paid in atoms of the fee asset. The getter retains its original name for compatibility.
     #[wasm_bindgen(getter, js_name = feeSats)]
     #[must_use]
     pub fn fee_sats(&self) -> u64 {
@@ -880,13 +932,15 @@ pub fn sdk_version() -> String {
 #[cfg(test)]
 mod tests {
     use simplicityhl::elements::hashes::sha256::Midstate;
-    use simplicityhl::elements::{AssetId, OutPoint, TxOut, Txid};
+    use simplicityhl::elements::{AssetId, BlockHash, OutPoint, Transaction, TxOut, Txid, encode};
 
-    use smplx_sdk::utils::asset_entropy;
+    use smplx_sdk::constants::FEE_EXCHANGE_RATE_SCALE;
+    use smplx_sdk::signer::{Signer, SignerError};
+    use smplx_sdk::utils::{asset_entropy, random_mnemonic};
 
     use super::{
         ContractHash, Covenant, FromStr, Hash, IssuanceDetails, IssuanceReport, SimplicityNetwork, TransactionBuilder,
-        resolve_network,
+        WalletSigner, resolve_network,
     };
 
     const TRIVIAL: &str = "fn main() { }";
@@ -928,6 +982,92 @@ mod tests {
         for name in ["", "mainnet", "Sequentia", "sequentia-regtest", "testnet"] {
             assert_eq!(resolve_network(name), Err(format!("Unknown network: {name}")));
         }
+    }
+
+    fn add_transfer(builder: &mut TransactionBuilder, wallet: &WalletSigner, asset: AssetId, amount: u64) {
+        let spent = TxOut {
+            script_pubkey: wallet.signer.get_address().script_pubkey(),
+            ..TxOut::new_fee(100_000, asset)
+        };
+        let vout = u32::try_from(builder.input_count()).unwrap();
+        builder
+            .add_wallet_input(&"11".repeat(32), vout, &encode::serialize_hex(&spent), None, None)
+            .unwrap();
+        builder
+            .add_output(&wallet.script_pubkey_hex(), amount, &asset.to_string(), None)
+            .unwrap();
+    }
+
+    fn check_fee(wallet: &WalletSigner, builder: &TransactionBuilder, asset: AssetId, multiple: u64) {
+        let estimate = wallet.estimate_fee(builder, 1_000.0).unwrap();
+        let signed = wallet.finalize_transaction(builder, 1_000.0).unwrap();
+        let tx: Transaction = encode::deserialize(&hex::decode(signed.hex()).unwrap()).unwrap();
+
+        assert_eq!(estimate, (tx.vsize() as u64).div_ceil(multiple));
+        assert_eq!(signed.fee_sats(), estimate);
+        assert_eq!(tx.fee_in(asset), estimate);
+    }
+
+    #[test]
+    fn testnet_needs_a_rate_even_for_the_policy_asset() {
+        let mut wallet = WalletSigner::new(&random_mnemonic(), "sequentia-testnet").unwrap();
+        let asset = wallet.network.policy_asset();
+        let mut builder = TransactionBuilder::new();
+        add_transfer(&mut builder, &wallet, asset, 50_000);
+
+        // Inspect the SDK errors before conversion to JsError, which requires a JS runtime.
+        assert!(matches!(
+            wallet.signer.estimate_fee(&builder.transaction, 1_000.0),
+            Err(SignerError::NoFeeExchangeRateSource(a)) if a == asset
+        ));
+        assert!(matches!(
+            wallet.signer.finalize_strict(&builder.transaction, 1_000.0),
+            Err(SignerError::NoFeeExchangeRateSource(a)) if a == asset
+        ));
+
+        wallet
+            .set_fee_exchange_rate(&asset.to_string(), FEE_EXCHANGE_RATE_SCALE, Some(0))
+            .unwrap();
+        assert!(matches!(
+            wallet.signer.estimate_fee(&builder.transaction, 1_000.0),
+            Err(SignerError::FeeExchangeRateExpired { asset: a, .. }) if a == asset
+        ));
+
+        wallet
+            .set_fee_exchange_rate(&asset.to_string(), FEE_EXCHANGE_RATE_SCALE, None)
+            .unwrap();
+        check_fee(&wallet, &builder, asset, 1);
+        wallet
+            .set_fee_exchange_rate(&asset.to_string(), 2 * FEE_EXCHANGE_RATE_SCALE, None)
+            .unwrap();
+        check_fee(&wallet, &builder, asset, 2);
+    }
+
+    #[test]
+    fn regtest_pays_in_the_selected_asset_of_a_multi_asset_transaction() {
+        let policy = AssetId::from_slice(&[1; 32]).unwrap();
+        let asset = AssetId::from_slice(&[2; 32]).unwrap();
+        let network = SimplicityNetwork::SequentiaRegtest {
+            policy_asset: policy,
+            genesis_hash: BlockHash::from_byte_array([3; 32]),
+        };
+        let mut wallet = WalletSigner {
+            signer: Signer::from_mnemonic(&random_mnemonic(), network),
+            network,
+        };
+        let mut builder = TransactionBuilder::new();
+        add_transfer(&mut builder, &wallet, policy, 100_000);
+        add_transfer(&mut builder, &wallet, asset, 50_000);
+
+        wallet
+            .set_fee_exchange_rate(&asset.to_string(), 3 * FEE_EXCHANGE_RATE_SCALE, None)
+            .unwrap();
+        assert!(matches!(
+            wallet.signer.fee_asset_for(&builder.transaction),
+            Err(SignerError::FeeAssetUnset(_))
+        ));
+        wallet.set_fee_asset(&asset.to_string()).unwrap();
+        check_fee(&wallet, &builder, asset, 3);
     }
 
     #[test]

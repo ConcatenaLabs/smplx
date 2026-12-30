@@ -24,3 +24,4 @@ hex = { workspace = true }
 wasm-bindgen = { version = "=0.2.100" }
 elements-miniscript = { version = "0.4" }
 serde_json = { version = "1.0" }
+web-time = "1.1"
