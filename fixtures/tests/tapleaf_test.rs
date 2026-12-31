@@ -11,7 +11,7 @@ fn program_tapleaf_test(context: simplex::TestContext) -> anyhow::Result<()> {
     let tapleaf_check = TapleafCheckProgram::new(&TapleafCheckArguments::default());
     let tapleaf_check_script = tapleaf_check.get_script_pubkey(context.get_network());
 
-    let tx_receipt = signer.send(tapleaf_check_script.clone(), 50)?;
+    let tx_receipt = signer.send_asset(tapleaf_check_script.clone(), 50, context.get_network().policy_asset())?;
     tx_receipt.wait()?;
 
     let tapleaf_check_utxo = provider.fetch_scripthash_utxos(&tapleaf_check_script)?[0].clone();

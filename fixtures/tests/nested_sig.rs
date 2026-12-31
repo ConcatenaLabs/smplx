@@ -22,7 +22,7 @@ fn fund_nested_sig(context: &simplex::TestContext) -> anyhow::Result<()> {
     let signer = context.get_default_signer();
     let (_, script) = get_nested_sig(context);
 
-    let tx_receipt = signer.send(script, 50_000)?;
+    let tx_receipt = signer.send_asset(script, 50_000, context.get_network().policy_asset())?;
     println!("Funded: {}", tx_receipt);
 
     Ok(())

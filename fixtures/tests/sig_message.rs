@@ -29,7 +29,7 @@ fn fund_sig_message(context: &simplex::TestContext) -> anyhow::Result<()> {
     let signer = context.get_default_signer();
     let (_, script) = get_sig_message(context);
 
-    let tx_receipt = signer.send(script, 50_000)?;
+    let tx_receipt = signer.send_asset(script, 50_000, context.get_network().policy_asset())?;
     println!("Funded: {}", tx_receipt);
 
     Ok(())
@@ -44,6 +44,8 @@ fn spend_sig_message(
     let provider = context.get_default_provider();
 
     let (program, script) = get_sig_message(context);
+    // The custom branch verifies SHA256 of the full transaction signature hash.
+    let program = program.as_ref().clone().with_custom_sig_message();
 
     let utxos = provider.fetch_scripthash_utxos(&script)?;
 
@@ -51,7 +53,7 @@ fn spend_sig_message(
 
     ft.add_program_input(
         PartialInput::new(utxos[0].clone()),
-        ProgramInput::new(Box::new(program.as_ref().clone()), Box::new(witness)),
+        ProgramInput::new(Box::new(program), Box::new(witness)),
         required_sig,
     );
 
