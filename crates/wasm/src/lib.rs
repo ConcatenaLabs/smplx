@@ -29,6 +29,7 @@ use smplx_sdk::transaction::{
 };
 
 use wasm_bindgen::prelude::*;
+use web_time::SystemTime;
 
 /// Why the name of Sequentia mainnet is refused: this build defines no mainnet.
 const MAINNET_UNDEFINED: &str = "Sequentia mainnet is not defined in this build of Simplex: its genesis block and \
@@ -300,6 +301,30 @@ pub fn covenant_parameter_types(source: &str) -> Result<String, JsError> {
     serde_json::to_string(&declared).map_err(|e| JsError::new(&format!("Cannot report parameter types: {e}")))
 }
 
+fn rate_observation(now: SystemTime, observed_at_ms: Option<u64>) -> Result<(SystemTime, Duration), &'static str> {
+    const FUTURE: &str = "Fee exchange rate timestamp is in the future";
+    let Some(ms) = observed_at_ms else {
+        return Ok((now, Duration::ZERO));
+    };
+    let observed_at_wall = web_time::UNIX_EPOCH
+        .checked_add(Duration::from_millis(ms))
+        .ok_or(FUTURE)?;
+    let initial_age = now.duration_since(observed_at_wall).map_err(|_| FUTURE)?;
+    Ok((observed_at_wall, initial_age))
+}
+
+fn exchange_rate_age(
+    initial_age: Duration,
+    monotonic_elapsed: Duration,
+    wall_now: SystemTime,
+    observed_at_wall: SystemTime,
+) -> Duration {
+    // Wall time counts device sleep, while monotonic time protects against clock rollback.
+    initial_age
+        .saturating_add(monotonic_elapsed)
+        .max(wall_now.duration_since(observed_at_wall).unwrap_or(Duration::ZERO))
+}
+
 /// The wallet's signer that understands how to work with Simplicity.
 #[wasm_bindgen]
 pub struct WalletSigner {
@@ -396,19 +421,12 @@ impl WalletSigner {
         observed_at_ms: Option<u64>,
     ) -> Result<(), JsError> {
         let asset = AssetId::from_str(asset_hex).map_err(|e| JsError::new(&format!("Invalid asset id: {e}")))?;
-        // Use wall time only to date a cached quote. Measure subsequent elapsed time monotonically.
-        let initial_age = match observed_at_ms {
-            Some(ms) => web_time::UNIX_EPOCH
-                .elapsed()
-                .ok()
-                .and_then(|now| now.checked_sub(Duration::from_millis(ms)))
-                .ok_or_else(|| JsError::new("Fee exchange rate timestamp is in the future"))?,
-            None => Duration::ZERO,
-        };
+        let (observed_at_wall, initial_age) =
+            rate_observation(SystemTime::now(), observed_at_ms).map_err(JsError::new)?;
         let set_at = web_time::Instant::now();
         self.signer
             .set_fee_exchange_rate_with_clock(asset, rate, FEE_EXCHANGE_RATE_OVERRIDE_LIFETIME, move || {
-                initial_age + set_at.elapsed()
+                exchange_rate_age(initial_age, set_at.elapsed(), SystemTime::now(), observed_at_wall)
             });
 
         Ok(())
@@ -934,13 +952,13 @@ mod tests {
     use simplicityhl::elements::hashes::sha256::Midstate;
     use simplicityhl::elements::{AssetId, BlockHash, OutPoint, Transaction, TxOut, Txid, encode};
 
-    use smplx_sdk::constants::FEE_EXCHANGE_RATE_SCALE;
+    use smplx_sdk::constants::{FEE_EXCHANGE_RATE_OVERRIDE_LIFETIME, FEE_EXCHANGE_RATE_SCALE};
     use smplx_sdk::signer::{Signer, SignerError};
     use smplx_sdk::utils::{asset_entropy, random_mnemonic};
 
     use super::{
-        ContractHash, Covenant, FromStr, Hash, IssuanceDetails, IssuanceReport, SimplicityNetwork, TransactionBuilder,
-        WalletSigner, resolve_network,
+        ContractHash, Covenant, Duration, FromStr, Hash, IssuanceDetails, IssuanceReport, SimplicityNetwork,
+        TransactionBuilder, WalletSigner, exchange_rate_age, rate_observation, resolve_network,
     };
 
     const TRIVIAL: &str = "fn main() { }";
@@ -1006,6 +1024,54 @@ mod tests {
         assert_eq!(estimate, (tx.vsize() as u64).div_ceil(multiple));
         assert_eq!(signed.fee_sats(), estimate);
         assert_eq!(tx.fee_in(asset), estimate);
+    }
+
+    #[test]
+    fn wall_clock_rollback_cannot_revive_an_expired_rate() {
+        let now = web_time::UNIX_EPOCH + Duration::from_secs(601);
+        let (observed, initial_age) = rate_observation(now, Some(1_000)).unwrap();
+        let age = exchange_rate_age(initial_age, Duration::from_secs(1), web_time::UNIX_EPOCH, observed);
+
+        assert_eq!(age, Duration::from_secs(601));
+        assert!(age > FEE_EXCHANGE_RATE_OVERRIDE_LIFETIME);
+    }
+
+    #[test]
+    fn device_sleep_expires_the_rate_even_if_monotonic_time_pauses() {
+        let (observed, initial_age) = rate_observation(web_time::UNIX_EPOCH, None).unwrap();
+        let after_sleep = observed + Duration::from_secs(3_600);
+        let age = exchange_rate_age(initial_age, Duration::from_secs(2), after_sleep, observed);
+
+        assert_eq!(age, Duration::from_secs(3_600));
+        assert!(age > FEE_EXCHANGE_RATE_OVERRIDE_LIFETIME);
+    }
+
+    #[test]
+    fn rate_is_valid_at_ten_minutes_and_expired_one_second_later() {
+        let mut wallet = WalletSigner::new(&random_mnemonic(), "sequentia-testnet").unwrap();
+        let asset = wallet.network.policy_asset();
+        let observed = web_time::UNIX_EPOCH;
+        let mut quote = |seconds| {
+            let now = observed + Duration::from_secs(seconds);
+            wallet
+                .signer
+                .set_fee_exchange_rate_with_clock(asset, 42, FEE_EXCHANGE_RATE_OVERRIDE_LIFETIME, move || {
+                    exchange_rate_age(Duration::ZERO, Duration::ZERO, now, observed)
+                });
+            wallet.signer.fee_exchange_rate(asset)
+        };
+
+        assert_eq!(quote(600).unwrap(), 42);
+        assert!(matches!(quote(601), Err(SignerError::FeeExchangeRateExpired { .. })));
+    }
+
+    #[test]
+    fn future_rate_timestamp_is_rejected() {
+        let now = web_time::UNIX_EPOCH + Duration::from_secs(1);
+        assert_eq!(
+            rate_observation(now, Some(1_001)),
+            Err("Fee exchange rate timestamp is in the future")
+        );
     }
 
     #[test]
