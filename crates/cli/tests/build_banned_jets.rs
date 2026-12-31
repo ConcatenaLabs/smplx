@@ -41,6 +41,21 @@ fn rejects_lbtc_asset_before_writing_artifacts() {
 }
 
 #[test]
+fn rejects_later_contract_before_writing_any_artifacts() {
+    let dir = project("fn main() { assert!(true); }");
+    let simf = dir.path().join("simf");
+    fs::rename(simf.join("contract.simf"), simf.join("a_clean.simf")).unwrap();
+    fs::write(simf.join("z_banned.simf"), LBTC).unwrap();
+
+    let output = build(&dir, &[]);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(error.contains("z_banned.simf"), "{error}");
+    assert!(error.contains("lbtc_asset"), "{error}");
+    assert!(!dir.path().join("src/artifacts").exists());
+}
+
+#[test]
 fn reports_each_relative_timelock_jet_once_across_branches() {
     let dir = project(
         "fn main() {

@@ -96,12 +96,24 @@ impl ArtifactsGenerator {
         })?;
 
         let simf_out_dir = out_dir.join(pathdiff);
-        let mut metadata = Metadata::default();
 
-        let artifacts = simfs
+        let processed = simfs
             .iter()
-            .map(|s| self.process_simf(s.as_ref(), base_dir, validated_deps, &simf_out_dir, &mut metadata))
+            .map(|s| self.process_simf(s.as_ref(), base_dir, validated_deps, &simf_out_dir))
             .collect::<Result<Vec<_>, _>>()?;
+
+        let mut metadata = Metadata::default();
+        let mut artifacts = Vec::with_capacity(processed.len());
+        for (artifact, source_entry) in processed {
+            if let Some(parent) = artifact.mirrored_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&artifact.mirrored_path, &source_entry.content)?;
+
+            let relative_path_str = artifact.relative_path.display().to_string();
+            metadata.sources.insert(relative_path_str, source_entry);
+            artifacts.push(artifact);
+        }
 
         let file = std::fs::File::create(&json_metadata_file)?;
         serde_json::to_writer_pretty(BufWriter::new(file), &metadata)?;
@@ -125,20 +137,14 @@ impl ArtifactsGenerator {
             .map_err(|e| BuildError::DependencyMap(e.to_string()))
     }
 
-    /// Processes a single `.simf` source file and write it to metadata:
-    /// - Writes its content to the mirrored path under `simf_out_dir`
-    /// - Extracts the contract name
-    ///
-    /// All path and name information needed for downstream stages is captured
-    /// here so later steps never need to re-derive anything.
+    /// Prepares a single `.simf` artifact and its metadata without writing any files.
     fn process_simf(
         &self,
         source: &Path,
         base_dir: &Path,
         validated_deps: &ValidatedDeps,
         simf_out_dir: &Path,
-        metadata: &mut Metadata,
-    ) -> Result<SimfArtifact, BuildError> {
+    ) -> Result<(SimfArtifact, SourceEntry), BuildError> {
         let relative_path = source
             .strip_prefix(base_dir)
             .map_err(BuildError::NoBasePathForGeneration)?
@@ -147,23 +153,17 @@ impl ArtifactsGenerator {
         let mirrored_path = simf_out_dir.join(&relative_path);
 
         let source_entry = self.process_content(source, base_dir, validated_deps)?;
-        if let Some(parent) = mirrored_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&mirrored_path, &source_entry.content)?;
-
-        let relative_path_str = relative_path.display().to_string();
-        metadata.sources.insert(relative_path_str, source_entry);
 
         let contract_name = SimfContent::extract_content_from_path(&source.to_path_buf())
             .map_err(BuildError::FailedToExtractContent)?
             .contract_name;
 
-        Ok(SimfArtifact {
+        let artifact = SimfArtifact {
             relative_path,
             mirrored_path,
             contract_name,
-        })
+        };
+        Ok((artifact, source_entry))
     }
 
     /// Reads and processes the content of a `.simf` file.
