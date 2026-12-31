@@ -3,6 +3,7 @@ pub mod config;
 mod contract_id;
 pub mod error;
 pub mod generator;
+mod lint;
 pub mod macros;
 pub mod resolver;
 

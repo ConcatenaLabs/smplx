@@ -268,16 +268,25 @@ the other leaf of the tree, on another chain, and with its padding altered.
 
 The node's [Simplicity page](https://github.com/ConcatenaLabs/Sequentia/blob/master/doc/sequentia/simplicity.md)
 covers the witness layout, the budget, the annex rule, activation on each chain and
-the traps. Two of
-the traps bite contracts written here:
+the traps. By default, `simplex build` refuses five jets that are unsafe on Sequentia.
 
 - `jet::lbtc_asset()` returns Liquid's asset id, which names nothing on Sequentia.
-- The four relative-timelock jets read the largest lock over every input, so a
-  spender defeats them with an old coin of their own. Read the input's own
-  sequence instead.
+- `jet::broken_do_not_use_check_lock_distance`, `jet::broken_do_not_use_check_lock_duration`,
+  `jet::broken_do_not_use_tx_lock_distance` and `jet::broken_do_not_use_tx_lock_duration`
+  read the largest relative lock over every input, so a spender can defeat them
+  with an old coin of their own. Require `jet::version() >= 2` and read
+  `jet::parse_sequence(jet::current_sequence())` for the input being spent.
 
-[`sequentia-contracts`](https://github.com/ConcatenaLabs/sequentia-contracts)
-lints both, and carries the audited helpers and the contract descriptor.
+The build compiles each entry point with its dependencies and again from the
+flattened source embedded in the bindings. It checks that the commitment roots
+match and scans every branch of both compiled programs, including code imported
+from dependencies. For source locations and checks on unused code, run
+`seqc lint --project .` from the project root using
+[`sequentia-contracts`](https://github.com/ConcatenaLabs/sequentia-contracts).
+
+For a deliberate regtest demonstration, `simplex build --allow-banned-jets`
+skips the jet check for that invocation only. Compilation and the commitment
+root check still have to pass.
 
 ## Working on this fork
 

@@ -11,7 +11,7 @@ impl Build {
     ///
     /// # Errors
     /// Returns a `CommandError` if it fails to resolve directories or files, or if artifact generation encounters an error.
-    pub fn run(config: &BuildConfig, deps: &DependencyConfig) -> Result<(), CommandError> {
+    pub fn run(config: &BuildConfig, deps: &DependencyConfig, allow_banned_jets: bool) -> Result<(), CommandError> {
         let output_dir = ArtifactsResolver::resolve_local_dir(&config.out_dir)?;
         let src_dir = ArtifactsResolver::resolve_local_dir(&config.src_dir)?;
 
@@ -20,11 +20,7 @@ impl Build {
 
         let files_to_build = ArtifactsResolver::resolve_files_to_build(&config.src_dir, &config.simf_files)?;
 
-        Ok(ArtifactsGenerator::generate_artifacts(
-            &output_dir,
-            &src_dir,
-            &files_to_build,
-            &dependency_builder,
-        )?)
+        let generator = ArtifactsGenerator { allow_banned_jets };
+        Ok(generator.generate(&output_dir, &src_dir, &files_to_build, &dependency_builder)?)
     }
 }

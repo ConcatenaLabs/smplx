@@ -106,6 +106,9 @@ pub enum BuildError {
     #[error("Failed to dry run the program: {0}")]
     DryRun(String),
 
+    #[error("{path}: banned jets on Sequentia\n{findings}\nRun `seqc lint --project .` for source locations.")]
+    BannedJets { path: PathBuf, findings: String },
+
     #[error("Invalid git repository URL: '{0}'")]
     InvalidGitUrl(String),
 
