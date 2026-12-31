@@ -50,15 +50,15 @@ fn issue_confidential_to_alice(alice: &Signer, bob: &Signer) -> anyhow::Result<(
 
 #[simplex::test]
 fn confidential_test(context: simplex::TestContext) -> anyhow::Result<()> {
-    let provider = context.get_default_provider();
+    let seq = context.get_network().policy_asset();
     let alice = context.get_default_signer();
-    let bob = context.random_signer();
+    let bob = context.random_signer().with_fee_asset(seq);
 
-    make_confidential_to_bob(alice, &bob, provider.get_network().policy_asset())?;
+    make_confidential_to_bob(alice, &bob, seq)?;
     issue_confidential_to_alice(alice, &bob)?;
 
     // spend confidential
-    let tx_receipt = bob.send(alice.get_address().script_pubkey(), 50)?;
+    let tx_receipt = bob.send_asset(alice.get_address().script_pubkey(), 50, seq)?;
     println!("Broadcast: {}", tx_receipt);
 
     Ok(())

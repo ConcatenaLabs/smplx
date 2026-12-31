@@ -295,7 +295,7 @@ lints both, and carries the audited helpers and the contract descriptor.
   two in one commit, so generic commits can be offered upstream as they are.
 - When updating the SWK commit of the `elements` patch, update it in every place
   it appears (`Cargo.toml`, `examples/basic/Cargo.toml`,
-  `crates/cli/src/commands/init.rs`, and `SEQUENTIA.md`) together.
+  `fixtures/Cargo.toml`, `crates/cli/src/commands/init.rs`, and `SEQUENTIA.md`) together.
 
 ### Invariants to preserve
 

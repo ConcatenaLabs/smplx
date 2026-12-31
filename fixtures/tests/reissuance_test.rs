@@ -92,11 +92,11 @@ fn reissue_tokens_to_bob<'a>(
 
 #[simplex::test]
 fn reissuance_test(context: simplex::TestContext) -> anyhow::Result<()> {
-    let provider = context.get_default_provider();
+    let seq = context.get_network().policy_asset();
     let alice = context.get_default_signer();
-    let bob = context.random_signer();
+    let bob = context.random_signer().with_fee_asset(seq);
 
-    let tx_receipt = make_confidential_to_bob(alice, &bob, provider.get_network().policy_asset())?;
+    let tx_receipt = make_confidential_to_bob(alice, &bob, seq)?;
 
     tx_receipt.wait()?;
     println!("Confirmed");

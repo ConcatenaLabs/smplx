@@ -21,7 +21,7 @@ fn dummy_log_level(context: simplex::TestContext) -> anyhow::Result<()> {
 
     let (dummy, script) = setup_dummy(&context);
 
-    let tx_receipt = signer.send(script.clone(), 50)?;
+    let tx_receipt = signer.send_asset(script.clone(), 50, context.get_network().policy_asset())?;
     println!("Funded dummy script: {}", tx_receipt);
 
     let utxos = provider.fetch_scripthash_utxos(&script)?;

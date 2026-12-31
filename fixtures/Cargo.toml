@@ -11,3 +11,6 @@ anyhow = { version = "1.0.101" }
 
 [dev-dependencies]
 serde_json = { version = "1.0.151" }
+
+[patch.crates-io]
+elements = { git = "https://github.com/ConcatenaLabs/SWK", rev = "fec7b47c2d32d422b918ea61d30a3988cf643771" }

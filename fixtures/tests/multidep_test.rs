@@ -19,7 +19,7 @@ fn spend_p2wpkh(context: &simplex::TestContext) -> anyhow::Result<()> {
 
     let (_, script) = get_multidep(context);
 
-    let tx_receipt = signer.send(script.clone(), 50)?;
+    let tx_receipt = signer.send_asset(script, 50, context.get_network().policy_asset())?;
     println!("Broadcast: {}", tx_receipt);
 
     Ok(())
