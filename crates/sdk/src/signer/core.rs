@@ -118,11 +118,9 @@ pub struct Signer {
 }
 
 /// An exchange rate set by hand, and how long it is trusted.
-#[derive(Debug, Clone, Copy)]
 struct RateOverride {
     rate: u64,
-    // `None` where the SDK has no clock (a browser), and the rate cannot be aged.
-    set_at: Option<Instant>,
+    age: Box<dyn Fn() -> Duration + Send + Sync>,
     lifetime: Duration,
 }
 
@@ -388,9 +386,14 @@ impl Signer {
     /// transaction is built.
     #[must_use]
     pub fn with_fee_asset(mut self, asset: AssetId) -> Self {
-        self.fee_asset = Some(asset);
+        self.set_fee_asset(asset);
 
         self
+    }
+
+    /// Selects the fee asset as in [`Self::with_fee_asset`] on an existing signer.
+    pub fn set_fee_asset(&mut self, asset: AssetId) {
+        self.fee_asset = Some(asset);
     }
 
     /// Values fees paid in `asset` at `rate` (atoms per [`FEE_EXCHANGE_RATE_SCALE`] units of the
@@ -401,8 +404,8 @@ impl Signer {
     /// Once the lifetime has passed, a fee in `asset` is refused with
     /// `SignerError::FeeExchangeRateExpired` until the rate is set again: a node values fees at its
     /// own rate when the transaction reaches it, and an old rate can underpay. In a browser
-    /// (`wasm32-unknown-unknown`) the SDK has no clock, so there the rate does not age, and the
-    /// host sets it afresh before each transaction.
+    /// (`wasm32-unknown-unknown`) this method has no clock and the rate does not age.
+    /// Use [`Self::set_fee_exchange_rate_with_clock`] to supply a browser clock.
     #[must_use]
     pub fn with_fee_exchange_rate(self, asset: AssetId, rate: u64) -> Self {
         self.with_fee_exchange_rate_for(asset, rate, FEE_EXCHANGE_RATE_OVERRIDE_LIFETIME)
@@ -411,16 +414,31 @@ impl Signer {
     /// As [`Self::with_fee_exchange_rate`], trusted for `lifetime` from now.
     #[must_use]
     pub fn with_fee_exchange_rate_for(mut self, asset: AssetId, rate: u64, lifetime: Duration) -> Self {
+        let set_at = clock_now();
+        self.set_fee_exchange_rate_with_clock(asset, rate, lifetime, move || {
+            set_at.map_or(Duration::ZERO, |start| start.elapsed())
+        });
+
+        self
+    }
+
+    /// Sets a rate as in [`Self::with_fee_exchange_rate_for`] using the host's clock.
+    /// Each quote calls `age` for the time elapsed since the host obtained the rate.
+    pub fn set_fee_exchange_rate_with_clock(
+        &mut self,
+        asset: AssetId,
+        rate: u64,
+        lifetime: Duration,
+        age: impl Fn() -> Duration + Send + Sync + 'static,
+    ) {
         self.fee_exchange_rates.insert(
             asset,
             RateOverride {
                 rate,
-                set_at: clock_now(),
+                age: Box::new(age),
                 lifetime,
             },
         );
-
-        self
     }
 
     /// Decides the asset a transaction's fee is paid in.
@@ -472,7 +490,7 @@ impl Signer {
     /// node lists no positive rate for the asset.
     pub fn fee_exchange_rate(&self, asset: AssetId) -> Result<u64, SignerError> {
         if let Some(set) = self.fee_exchange_rates.get(&asset) {
-            let age = set.set_at.map_or(Duration::ZERO, |set_at| set_at.elapsed());
+            let age = (set.age)();
 
             if age > set.lifetime {
                 return Err(SignerError::FeeExchangeRateExpired {
@@ -1635,6 +1653,30 @@ mod tests {
         let signer = signer.with_fee_exchange_rate(asset, 42);
         assert_eq!(signer.fee_exchange_rate(asset).unwrap(), 42);
         assert_eq!(FEE_EXCHANGE_RATE_OVERRIDE_LIFETIME, Duration::from_mins(10));
+    }
+
+    #[test]
+    fn each_quote_checks_the_age_on_the_host_clock() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let asset = AssetId::from_slice(&[7; 32]).unwrap();
+        let mut signer = sequentia_signer();
+        let age = Arc::new(AtomicU64::new(0));
+        let clock = Arc::clone(&age);
+        signer.set_fee_exchange_rate_with_clock(asset, 42, Duration::from_secs(60), move || {
+            Duration::from_secs(clock.load(Ordering::Relaxed))
+        });
+
+        assert_eq!(signer.fee_exchange_rate(asset).unwrap(), 42);
+        age.store(61, Ordering::Relaxed);
+        assert!(matches!(
+            signer.fee_exchange_rate(asset),
+            Err(SignerError::FeeExchangeRateExpired {
+                age_secs: 61,
+                lifetime_secs: 60,
+                ..
+            })
+        ));
     }
 
     #[test]
