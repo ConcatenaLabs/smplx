@@ -9,7 +9,6 @@ use simplicityhl::elements::{
     confidential::{AssetBlindingFactor, ValueBlindingFactor},
 };
 
-use crate::provider::SimplicityNetwork;
 use crate::utils;
 
 use super::change_output::ChangeOutput;
@@ -424,22 +423,6 @@ impl FinalTransaction {
                 || el.partial_input.witness_utxo.asset.is_confidential()
                 || el.partial_input.secrets.is_some()
         })
-    }
-
-    /// Calculates the fee delta for a transaction based on the inputs and outputs.
-    ///
-    /// The fee delta represents the net difference between the available asset amount
-    /// from the transaction's inputs and the consumed asset amount by its outputs.
-    /// The function considers the network's policy asset to determine which inputs
-    /// and outputs contribute to the calculation.
-    ///
-    /// # Errors
-    /// Returns [`FeeDeltaOverflow`] if the difference is outside the range of an `i64`.
-    ///
-    /// # Panics
-    /// Function will panic if the asset isn't unblinded correctly, and if PST input asset and amount is confidential.
-    pub fn calculate_fee_delta(&self, network: &SimplicityNetwork) -> Result<i64, FeeDeltaOverflow> {
-        self.calculate_fee_delta_in(network.policy_asset())
     }
 
     /// Calculates the fee delta in a given asset: what the inputs carry of it less what the
@@ -1053,6 +1036,26 @@ mod tests {
         ft.add_output(PartialOutput::new(Script::new(), 4000, policy));
 
         assert!(!ft.is_balanced());
+    }
+
+    #[test]
+    fn fee_delta_counts_only_the_named_asset() {
+        let policy = dummy_asset_id(0xAA);
+        let fee_asset = dummy_asset_id(0xBB);
+        let mut ft = FinalTransaction::new();
+        ft.add_input(
+            PartialInput::new(explicit_utxo(0x01, 0, 5000, policy)),
+            RequiredSignature::None,
+        );
+        ft.add_output(PartialOutput::new(Script::new(), 5000, policy));
+        ft.add_input(
+            PartialInput::new(explicit_utxo(0x02, 0, 1000, fee_asset)),
+            RequiredSignature::None,
+        );
+        ft.add_output(PartialOutput::new(Script::new(), 950, fee_asset));
+
+        assert_eq!(ft.calculate_fee_delta_in(policy), Ok(0));
+        assert_eq!(ft.calculate_fee_delta_in(fee_asset), Ok(50));
     }
 
     /// The largest amount one output holds on the chain: a node keeps an amount in an `i64`.

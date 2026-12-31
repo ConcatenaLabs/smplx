@@ -95,6 +95,10 @@ A test that moves more than one asset names its fee asset:
 let signer = context.random_signer().with_fee_asset(asset);
 ```
 
+Use `FinalTransaction::calculate_fee_delta_in(asset)` to measure how much of
+that asset the inputs leave after paying the outputs. The removed
+`calculate_fee_delta(&network)` counted only the policy asset.
+
 ## Contracts with several leaves
 
 A program built with `Program::new` pays to an output with one Simplicity leaf.
