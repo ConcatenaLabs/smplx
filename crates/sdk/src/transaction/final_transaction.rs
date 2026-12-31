@@ -148,14 +148,8 @@ impl FinalInput {
     pub fn to_input(&self) -> Input {
         let mut pst_input = self.partial_input.to_input();
 
-        // populate the input manually since `input.merge` is private
         if let Some(issuance_input) = &self.issuance_input {
-            let issue = issuance_input.to_input();
-
-            pst_input.issuance_value_amount = issue.issuance_value_amount;
-            pst_input.issuance_asset_entropy = issue.issuance_asset_entropy;
-            pst_input.issuance_inflation_keys = issue.issuance_inflation_keys;
-            pst_input.blinded_issuance = issue.blinded_issuance;
+            issuance_input.apply_to(&mut pst_input);
 
             if matches!(issuance_input, IssuanceInput::Reissuance { .. }) {
                 pst_input.issuance_blinding_nonce = Some(self.reissuance_nonce());

@@ -31,12 +31,21 @@ fn reissuance_test(context: simplex::TestContext) -> anyhow::Result<()> {
     let mut issuance = FinalTransaction::new();
     let issued = issuance.add_issuance_input(
         PartialInput::new(funding[0].clone()),
-        IssuanceInput::new_issuance(1_000, 1, [9; 32]),
+        IssuanceInput::new_issuance(1_000, 1, [9; 32]).with_denomination(2)?,
         RequiredSignature::NativeEcdsa,
     );
     issuance.add_output(PartialOutput::new(me.clone(), 1_000, issued.asset_id));
     issuance.add_output(PartialOutput::new(me.clone(), 1, issued.inflation_asset_id));
-    signer.broadcast(&issuance)?.wait()?;
+    let receipt = signer.broadcast(&issuance)?;
+    receipt.wait()?;
+    let confirmed = utils
+        .rpc()
+        .call("getrawtransaction", &[receipt.txid().to_string().into(), true.into()])?;
+    anyhow::ensure!(
+        confirmed["vin"][0]["issuance"]["denomination"] == 2,
+        "unexpected issuance reported by the node: {}",
+        confirmed["vin"][0]["issuance"]
+    );
 
     let token = signer.get_utxos_asset(issued.inflation_asset_id)?.remove(0);
     anyhow::ensure!(

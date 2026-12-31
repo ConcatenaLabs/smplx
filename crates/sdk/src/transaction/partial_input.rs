@@ -166,6 +166,41 @@ pub struct TapscriptInput {
     pub witness: Vec<TapscriptWitness>,
 }
 
+/// Decimal places in a Sequentia issuance, from 0 to 18 inclusive. Defaults to 8.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Denomination(u8);
+
+/// The requested denomination exceeds Sequentia's maximum asset precision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("Issuance denomination {0} is outside the range 0..={MAX_ASSET_PRECISION}")]
+pub struct InvalidDenomination(pub u8);
+
+// MAX_ASSET_PRECISION in Sequentia's src/assetsdir.h.
+const MAX_ASSET_PRECISION: u8 = 18;
+
+impl Default for Denomination {
+    fn default() -> Self {
+        Self(8)
+    }
+}
+
+impl TryFrom<u8> for Denomination {
+    type Error = InvalidDenomination;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        if value > MAX_ASSET_PRECISION {
+            return Err(InvalidDenomination(value));
+        }
+        Ok(Self(value))
+    }
+}
+
+impl From<Denomination> for u8 {
+    fn from(value: Denomination) -> Self {
+        value.0
+    }
+}
+
 /// Represents an input designated for asset issuance or reissuance.
 #[derive(Clone, Debug)]
 pub enum IssuanceInput {
@@ -177,6 +212,8 @@ pub enum IssuanceInput {
         inflation_amount: u64,
         /// The contract hash or entropy used to derive the generated `AssetId`.
         asset_entropy: [u8; 32],
+        /// The number of decimal places in the asset's display unit.
+        denomination: Denomination,
     },
     /// Represents a reissuance of an existing asset.
     Reissuance {
@@ -184,6 +221,8 @@ pub enum IssuanceInput {
         issuance_amount: u64,
         /// The original asset's entropy used to tie this reissuance back to the parent issuance.
         asset_entropy: [u8; 32],
+        /// The denomination byte on this reissuance. The original issuance sets the asset's precision.
+        denomination: Denomination,
     },
 }
 
@@ -292,6 +331,7 @@ impl IssuanceInput {
             issuance_amount,
             inflation_amount,
             asset_entropy,
+            denomination: Denomination::default(),
         }
     }
 
@@ -301,35 +341,56 @@ impl IssuanceInput {
         Self::Reissuance {
             issuance_amount,
             asset_entropy,
+            denomination: Denomination::default(),
         }
+    }
+
+    /// Sets the issuance's decimal places (default 8). Amounts stay in atoms.
+    ///
+    /// # Errors
+    /// Returns [`InvalidDenomination`] for values outside `0..=18`.
+    pub fn with_denomination(mut self, value: u8) -> Result<Self, InvalidDenomination> {
+        match &mut self {
+            Self::Issuance { denomination, .. } | Self::Reissuance { denomination, .. } => {
+                *denomination = value.try_into()?;
+            }
+        }
+        Ok(self)
     }
 
     /// Converts this `IssuanceInput` into a partial PSET `Input` configured for issuance or reissuance.
     #[must_use]
     pub fn to_input(&self) -> Input {
-        let (issuance_amount, asset_entropy, inflation_amount) = match self {
+        let mut input = Input::default();
+        self.apply_to(&mut input);
+        input
+    }
+
+    pub(super) fn apply_to(&self, input: &mut Input) {
+        let (issuance_amount, asset_entropy, inflation_amount, denomination) = match *self {
             Self::Issuance {
                 issuance_amount,
                 inflation_amount,
                 asset_entropy,
-            } => {
-                let inflation_amount = (*inflation_amount > 0).then_some(*inflation_amount);
-
-                (*issuance_amount, *asset_entropy, inflation_amount)
-            }
+                denomination,
+            } => (
+                issuance_amount,
+                asset_entropy,
+                (inflation_amount > 0).then_some(inflation_amount),
+                denomination,
+            ),
             Self::Reissuance {
                 issuance_amount,
                 asset_entropy,
-            } => (*issuance_amount, *asset_entropy, None),
+                denomination,
+            } => (issuance_amount, asset_entropy, None, denomination),
         };
 
-        Input {
-            issuance_value_amount: Some(issuance_amount),
-            issuance_asset_entropy: Some(asset_entropy),
-            issuance_inflation_keys: inflation_amount,
-            blinded_issuance: Some(0x00),
-            ..Default::default()
-        }
+        input.issuance_value_amount = Some(issuance_amount);
+        input.issuance_asset_entropy = Some(asset_entropy);
+        input.issuance_inflation_keys = inflation_amount;
+        input.blinded_issuance = Some(0x00);
+        input.set_issuance_denomination(denomination.into());
     }
 }
 
@@ -338,6 +399,26 @@ mod tests {
     use super::*;
 
     const SIGHASH: [u8; 32] = [0x11; 32];
+
+    #[test]
+    fn issuance_denominations_follow_the_node_range() {
+        for input in [
+            IssuanceInput::new_issuance(100, 1, [1; 32]),
+            IssuanceInput::new_reissuance(100, [1; 32]),
+        ] {
+            assert_eq!(input.to_input().issuance_denomination(), 8);
+            for value in [0, 2, 8, 9, 18] {
+                let chosen = input.clone().with_denomination(value).unwrap();
+                assert_eq!(chosen.to_input().issuance_denomination(), value);
+            }
+            for value in [19, u8::MAX] {
+                assert_eq!(
+                    input.clone().with_denomination(value).unwrap_err(),
+                    InvalidDenomination(value)
+                );
+            }
+        }
+    }
 
     #[test]
     fn sighash_message_is_the_sighash() {
